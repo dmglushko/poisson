@@ -285,7 +285,7 @@ class Stage:
 
 def make_import_mesh_stage(build_dir: Path | str | None = None) -> Stage:
     """Create the Stage for `poisson_import --mesh ...` -> `MeshProperties` `.h5`."""
-    return Stage.from_cli(
+    stage = Stage.from_cli(
         name="import_mesh",
         binary="poisson_import",
         input_flags={"mesh": "--mesh", "materials": "--material", "charges": "--charges"},
@@ -296,6 +296,28 @@ def make_import_mesh_stage(build_dir: Path | str | None = None) -> Stage:
         build_dir=build_dir,
         version="import_mesh_v2",
     )
+    base_build = stage.build_command
+
+    def build_cmd(call: StageCall) -> list[str]:
+        charges = call.inputs.get("charges")
+        if (
+            call.settings.get("ignore_empty_charges")
+            and isinstance(charges, Artifact)
+            and charges.size_bytes == 0
+        ):
+            filtered_inputs = {k: v for k, v in call.inputs.items() if k != "charges"}
+            call = StageCall(
+                executable=call.executable,
+                inputs=filtered_inputs,
+                outputs=call.outputs,
+                info_path=call.info_path,
+                settings=call.settings,
+                config_path=call.config_path,
+            )
+        return base_build(call)
+
+    stage.build_command = build_cmd
+    return stage
 
 
 def make_import_free_charges_stage(build_dir: Path | str | None = None) -> Stage:
@@ -354,6 +376,7 @@ def import_mesh(
     materials: Sequence[Artifact | str | os.PathLike[str]] = (),
     charges: Artifact | str | os.PathLike[str] | None = None,
     screening: bool = True,
+    ignore_empty_charges: bool = False,
     **options: Any,
 ) -> Artifact:
     """Run the cached `poisson_import --mesh` stage and return the `MeshProperties` Artifact.
@@ -378,6 +401,8 @@ def import_mesh(
         settings["material_formats"] = [item[1] for item in mat_pairs]
     if charges is not None:
         inputs["charges"] = charges
+    if ignore_empty_charges:
+        settings["ignore_empty_charges"] = True
 
     result = run.run_stage(stage, inputs=inputs, settings=settings, **options)
     assert isinstance(result, Artifact)
@@ -594,16 +619,15 @@ def case_mesh(run: RunContext, case: Any, **mesh_options: Any) -> Artifact:
     """
     inputs = case_inputs(run, case)
     msh = gmsh_mesh(run, inputs["geometry"], **mesh_options)
-    charges = inputs["charges"]
-    # An empty .cha (no charges) is left out, so the importer does not warn about it. Only a
-    # dry-run placeholder has no known size; it is passed on.
-    has_charges = charges.content_id.startswith("dryrun:") or charges.size_bytes > 0
+    # Keep `charges` in the stage inputs unconditionally so cold DAG planning and real task
+    # execution have identical input slots; empty `.cha` files are omitted from the CLI command.
     return import_mesh(
         run,
         msh,
         materials=[inputs["materials"]],
-        charges=charges if has_charges else None,
+        charges=inputs["charges"],
         screening=case.screened,
+        ignore_empty_charges=True,
     )
 
 

@@ -43,6 +43,22 @@ Check the setup with the smoke test:
 bash scripts/delftblue/submit.sh scripts/delftblue/smoke_test.py --time 00:05:00
 ```
 
+### Verification meshing (`gmsh` with OpenCASCADE)
+
+DelftBlue's built-in `gmsh/4.15.1` (`2026`) and `gmsh/4.13.1` (`2025`) modules are compiled without
+OpenCASCADE, and the regular upstream GUI tarball requires `libXinerama.so.1` (missing on compute
+nodes). To run verification meshing (`run.case_mesh(...)` and `ctest -R verification`), install the
+official headless SDK tarball once into `~/.local/` (`env.sh` adds `~/.local/bin` to `PATH`):
+
+```bash
+mkdir -p ~/.local/opt ~/.local/bin
+curl -sSL https://gmsh.info/bin/Linux/gmsh-4.15.2-nox-Linux64-sdk.tgz | tar -xz -C ~/.local/opt
+ln -sfn ~/.local/opt/gmsh-4.15.2-nox-Linux64-sdk/bin/gmsh ~/.local/bin/gmsh
+```
+
+This build includes OpenCASCADE, has no X11/OpenGL dependencies, and produces identical stage code
+hashes on login and compute nodes.
+
 ## Running an experiment
 
 An experiment is the same Python file you run on your laptop, ending with:

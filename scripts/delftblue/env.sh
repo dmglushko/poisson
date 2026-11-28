@@ -40,6 +40,10 @@ fi
 
 export POISSON_REPO POISSON_BUILD_DIR POISSON_CACHE_DIR POISSON_SLURM_ACCOUNT POISSON_MODULES
 export PYTHONPATH="${POISSON_REPO}/python${PYTHONPATH:+:${PYTHONPATH}}"
+# Ensure user-installed tools such as headless gmsh (~/.local/bin/gmsh) are on PATH in batch jobs.
+if [[ -d "${HOME}/.local/bin" && ":${PATH}:" != *":${HOME}/.local/bin:"* ]]; then
+    export PATH="${HOME}/.local/bin:${PATH}"
+fi
 # Cross-node locking for the shared cache (flock may not coordinate between nodes).
 export POISSON_CACHE_LOCK_MODE="${POISSON_CACHE_LOCK_MODE:-lockfile}"
 # HDF5's own file locking needs flock on the shared filesystem; the stage files don't need it.

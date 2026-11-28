@@ -193,6 +193,21 @@ class VerificationRunnerTest(unittest.TestCase):
         dry = run_experiment(experiment, cache=self.cache, dry_run=True)
         self.assertEqual(dry.cache_misses, 0, [(s.stage, s.status) for s in dry.branches[0].stages])
 
+    def test_dag_mode_handles_charge_free_case_mesh_on_cold_cache(self) -> None:
+        from poisson_runner import plan_dag, run_dag_task
+
+        def experiment(run):
+            return {"mesh": run.case_mesh(PLANAR, h_max=0.5)}
+
+        plan = plan_dag(experiment, cache=self.cache)
+        payload = plan.to_dict()
+        for g in plan.groups:
+            for i in range(len(g.units)):
+                run_dag_task(experiment, payload, g.id, i, cache=self.cache)
+        collected = run_experiment(experiment, cache=self.cache, cache_mode="read_only", require_cached=True)
+        self.assertEqual(collected.cache_misses, 0)
+        self.assertEqual(collected.branches[0]["mesh"].info["warnings"], [])
+
     def test_geo_must_be_self_contained(self) -> None:
         box = self.tmp / "box.geo"
         box.write_text('SetFactory("OpenCASCADE");\nBox(1) = {0, 0, 0, 1, 1, 1};\n'
