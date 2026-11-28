@@ -145,9 +145,11 @@ node_error, info }`.
    there, and the exact norms (over the same region) change with it; compare relative errors
    across meshes. With $r_0 = 0$ nothing is excluded; quadrature points and nodes where the
    **exact** solution is not finite (exactly on a charge) are skipped and counted, and
-   `measured_volume` accumulates only the weights of non-skipped points. A non-finite value
-   from the computed `SolutionField` (at a quadrature point or vertex) is always rejected
-   (`std::invalid_argument`), and overflowing norm accumulations throw `std::runtime_error`.
+   `measured_volume` accumulates only the weights of non-skipped points. With $r_0 > 0$ a
+   non-finite exact value can only be a bug in the case, so it throws `std::runtime_error`. A
+   non-finite value from the computed `SolutionField` (at a quadrature point or vertex) is
+   always rejected (`std::invalid_argument`), and a norm, maximum or node error that overflows
+   throws `std::overflow_error`, so an overflow is never written as JSON `null`.
 3. **Norms** over the measured region $\Omega_m$ (non-metal, non-excluded tets), $e = u_h - u$,
    per tet with $\varepsilon = \varepsilon_r$ and $c = \varepsilon_r / \lambda^2$ when
    `mesh.screened` and `screening_length > 0` (else 0), from the mesh's own materials:
