@@ -1,12 +1,17 @@
 // Tests for the verification cases: the exact solutions satisfy the equation, the boundary
 // and interface conditions, and match closed forms; invalid settings are rejected; the
 // generated input files import into a mesh that matches the case (with gmsh, if installed),
-// and meshes of other problems are caught.
+// and meshes of other problems are caught. Also the ErrorEvaluator: its norms, the exclusion
+// around charges, the node rule, the SolutionField abstraction and its validation.
 
 #include "amr/red_green_refinement.h"
 #include "common/constants.h"
+#include "common/mesh_locator.h"
+#include "common/quadrature.h"
 #include "importer/importer.h"
+#include "test_support.h"
 #include "verification/case_inputs.h"
+#include "verification/error_evaluator.h"
 #include "verification/image_cases.h"
 #include "verification/layered_cases.h"
 
@@ -23,19 +28,13 @@
 #include <string>
 
 namespace fs = std::filesystem;
+
+double verification_distance(const std::array<double, 3>& a, const std::array<double, 3>& b) {
+    return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
 using Vec3 = std::array<double, 3>;
 using BcType = MeshProperties::BcType;
 using BC = MeshProperties::BoundaryCondition;
-
-int failures = 0;
-
-#define CHECK(condition)                                                     \
-    do {                                                                     \
-        if (!(condition)) {                                                  \
-            std::cerr << "FAILED line " << __LINE__ << ": " #condition "\n"; \
-            ++failures;                                                      \
-        }                                                                    \
-    } while (false)
 
 void check_near(int line, double actual, double expected, double tolerance) {
     if (!(std::abs(actual - expected) <= tolerance)) {
@@ -43,22 +42,8 @@ void check_near(int line, double actual, double expected, double tolerance) {
         ++failures;
     }
 }
-#define CHECK_NEAR(actual, expected, tolerance) check_near(__LINE__, actual, expected, tolerance)
 
-void check_invalid(int line, const std::function<void()>& call, const std::string& expected) {
-    try {
-        call();
-    } catch (const std::invalid_argument& error) {
-        if (std::string(error.what()).find(expected) == std::string::npos) {
-            std::cerr << "FAILED line " << line << ": expected '" << expected << "' in: " << error.what() << "\n";
-            ++failures;
-        }
-        return;
-    }
-    std::cerr << "FAILED line " << line << ": no std::invalid_argument, expected '" << expected << "'\n";
-    ++failures;
-}
-#define CHECK_INVALID(call, expected) check_invalid(__LINE__, [&] { call; }, expected)
+#define CHECK_INVALID(call, expected) check_throws<std::invalid_argument>(__LINE__, [&] { call; }, expected)
 
 constexpr double K = poisson::constants::coulomb_constant_nm;
 const BC dirichlet0{BcType::Dirichlet, 0, std::nullopt};
@@ -108,6 +93,26 @@ void check_pde(int line, const VerificationCase& c, const Vec3& x, std::size_t m
     }
 }
 #define CHECK_PDE(...) check_pde(__LINE__, __VA_ARGS__)
+
+// grad_u is the gradient of u at x (central differences with step h, relative tolerance).
+void check_gradient(int line, const VerificationCase& c, const Vec3& x, std::size_t m, double h = 1e-5) {
+    const Vec3 g = c.grad_u(x, m);
+    double scale = 0;
+    for (const double v : g) scale = std::max(scale, std::abs(v));
+    for (int k = 0; k < 3; ++k) {
+        Vec3 a = x, b = x;
+        a[k] += h;
+        b[k] -= h;
+        const double ua = c.u(a, m), ub = c.u(b, m);
+        if (!std::isfinite(ua) || !std::isfinite(ub) || !std::isfinite(g[k])) {
+            std::cerr << "FAILED line " << line << ": u or grad_u is not finite near (" << x[0] << ", " << x[1] << ", " << x[2] << ")\n";
+            ++failures;
+            return;
+        }
+        check_near(line, g[k], (ua - ub) / (2 * h), 1e-6 * (1 + scale));
+    }
+}
+#define CHECK_GRADIENT(...) check_gradient(__LINE__, __VA_ARGS__)
 
 // ---------------------------------------------------------------- planar layers
 
@@ -291,14 +296,54 @@ void test_spherical() {
         const double r = 2, h = 1e-6;
         CHECK_NEAR(c.u({0, 0, r}, 0), c.u({0, 0, r}, 1), 1e-12);
         CHECK_NEAR(3 * c.grad_u({0, 0, r}, 0)[2], 9 * c.grad_u({0, 0, r}, 1)[2], 1e-10);
-        // One-sided inside the shell: beyond r = 5 the formula is held at its edge value.
+        // One-sided inside the shell: beyond r = 5 the formula is extended linearly in r.
         const double du = (c.u({0, 0, 5}, 1) - c.u({0, 0, 5 - 2 * h}, 1)) / (2 * h);
         CHECK_NEAR(9 * du + 0.3 * c.u({0, 0, 5}, 1), 0.01, 1e-7);
         CHECK_NEAR(9 * c.grad_u({0, 0, 5}, 1)[2] + 0.3 * c.u({0, 0, 5}, 1), 0.01, 1e-12);
-        CHECK(c.u({0, 0, 5.5}, 1) == c.u({0, 0, 5}, 1));
+        CHECK_NEAR(c.u({0, 0, 5.5}, 1), c.u({0, 0, 5}, 1) + 0.5 * c.grad_u({0, 0, 5}, 1)[2], 1e-14);
         CHECK_PDE(c, {0.5, 0.6, 0.7}, 0);
         CHECK_PDE(c, {2.5, 2.0, 1.0}, 1);
     }
+}
+
+// Points of a layer slightly outside it (the faceted mesh of a sphere): u is extended in r so
+// that grad_u stays its exact gradient, C^1 across the sphere, without overflow.
+void test_layer_extension() {
+    // A screened shell between two spheres. On the cavity side of the inner sphere (a shell tet
+    // on a flat facet of it) and just past the outer sphere, grad_u is the gradient of u.
+    SphericalLayersCase shell({{dielectric("shell", 3, 3.9, 0.8)}, 1, dirichlet(0.5), dirichlet(-0.2), 0, true});
+    const Vec3 dir{0.48, -0.6, 0.64};   // unit length
+    const auto at = [&](double r) { return Vec3{r * dir[0], r * dir[1], r * dir[2]}; };
+    for (const double r : {0.9, 0.97, 0.999, 4.001, 4.03, 4.1}) CHECK_GRADIENT(shell, at(r), 0);
+    // C^1 across the spheres: u and grad u agree from both sides to first order.
+    for (const double r : {1.0, 4.0}) {
+        const double d = 1e-7;
+        const Vec3 gi = shell.grad_u(at(r - d), 0), go = shell.grad_u(at(r + d), 0);
+        for (int k = 0; k < 3; ++k) CHECK_NEAR(gi[k], go[k], 1e-5 * (1 + std::abs(go[k])));
+        CHECK_NEAR(shell.u(at(r - d), 0), shell.u(at(r + d), 0), 1e-6);
+    }
+    // The extension is linear in r: the value at r_c plus u'(r_c) (r - r_c).
+    const double u1 = shell.u(at(1), 0), g1 = shell.grad_u(at(1), 0)[0] / dir[0];
+    CHECK_NEAR(shell.u(at(0.9), 0), u1 + g1 * (0.9 - 1), 1e-13);
+
+    // Strong screening (lambda = 1e-3 nm): the analytical continuation 0.5 nm into the cavity
+    // grows like exp(500); the extension stays finite and consistent.
+    SphericalLayersCase strong({{dielectric("shell", 2, 11.7, 1e-3)}, 1, dirichlet(1), dirichlet(0), 0, true});
+    for (const double r : {0.5, 0.95, 3.2}) {
+        CHECK(std::isfinite(strong.u(at(r), 0)));
+        CHECK_GRADIENT(strong, at(r), 0, 1e-6);
+    }
+
+    // A charged two-layer ball: the core just past its outer radius, the shell on the core's side.
+    SphericalLayersCase ball({{dielectric("core", 2, 3, 0.7), dielectric("shell", 3, 9, 1.4)}, 0, std::nullopt, robin(0.3, 0.01), -2, true});
+    for (const double r : {2.02, 2.1}) CHECK_GRADIENT(ball, at(r), 0);
+    for (const double r : {1.9, 1.98, 5.05}) CHECK_GRADIENT(ball, at(r), 1);
+
+    // Planar layers use the layer's formula itself outside the layer (u and grad_u at the
+    // same x), so they are consistent there too.
+    PlanarLayersCase planar({{dielectric("a", 1, 2, 0.3), dielectric("b", 1, 5)}, dirichlet(0), dirichlet(1), 1, 1, true});
+    for (const double x : {-1e-3, 0.5, 1.001}) CHECK_GRADIENT(planar, Vec3{x, 0.5, 0.5}, 0);
+    for (const double x : {0.999, 2.001}) CHECK_GRADIENT(planar, Vec3{x, 0.5, 0.5}, 1);
 }
 
 // ---------------------------------------------------------------- image cases
@@ -402,6 +447,159 @@ void test_regressions() {
     for (const auto& m : mesh_mismatches(tet, c)) untagged = untagged || m.find("4 outer tet faces have no boundary condition") != std::string::npos;
     CHECK(untagged);
 }
+
+// ---------------------------------------------------------------- error evaluation
+
+// The structured unit cube (cube_mesh) stretched to the box [lo, hi] with the case's materials,
+// boundary conditions, charges and screening: `material_of(centroid)` is the case material of
+// a tet, `side_condition[side]` the condition on each cube side (x = lo, x = hi, y = lo, ...).
+MeshProperties box_mesh(const VerificationCase& c, int n, const Vec3& lo, const Vec3& hi,
+                        const std::function<uint16_t(const Vec3&)>& material_of, const std::array<BC, 6>& side_condition) {
+    const auto& conditions = c.problem().boundary_conditions;
+    std::array<uint16_t, 6> side_bc{};
+    for (int side = 0; side < 6; ++side) {
+        const BC& want = side_condition[side];
+        std::size_t i = 0;
+        while (i < conditions.size() && !(conditions[i].type == want.type && conditions[i].value == want.value &&
+                                          conditions[i].alpha == want.alpha))
+            ++i;
+        if (i == conditions.size()) throw std::logic_error("box_mesh: the case has no such condition");
+        side_bc[side] = static_cast<uint16_t>(i);
+    }
+    MeshProperties mesh = cube_mesh(n, side_bc, conditions, c.problem().materials);
+    for (auto& p : mesh.nodes)
+        for (int d = 0; d < 3; ++d) p[d] = lo[d] + (hi[d] - lo[d]) * p[d];
+    for (auto& element : mesh.elements) {
+        Vec3 centroid{0, 0, 0};
+        for (const uint32_t node : element.node)
+            for (int d = 0; d < 3; ++d) centroid[d] += mesh.nodes[node][d] / 4;
+        element.material = material_of(centroid);
+    }
+    mesh.charges = c.problem().charges;
+    mesh.screened = c.problem().screened;
+    return mesh;
+}
+
+// The nodal interpolant of the exact solution (0 where it is not finite, i.e. on a charge).
+std::vector<double> interpolate(const MeshProperties& mesh, const VerificationCase& c) {
+    std::vector<double> u(mesh.nodes.size(), 0);
+    std::vector<bool> done(mesh.nodes.size(), false);
+    for (const auto& element : mesh.elements)
+        for (const uint32_t n : element.node) {
+            if (done[n]) continue;
+            done[n] = true;
+            const double v = c.u(mesh.nodes[n], c.material_index(mesh.materials[element.material].name));
+            u[n] = std::isfinite(v) ? v : 0;
+        }
+    return u;
+}
+
+// The exact solution itself as a SolutionField: what a solution with an analytical part
+// (P3M) looks like to the evaluator. Mesh material m is case material m.
+class ExactField final : public SolutionField {
+public:
+    ExactField(const MeshProperties& mesh, const VerificationCase& c) : SolutionField(mesh), c_(c) {}
+
+private:
+    FieldValue value_at(uint32_t element, const std::array<double, 4>&, const Vec3& x) const override {
+        const std::size_t m = mesh().elements[element].material;
+        return {c_.u(x, m), c_.grad_u(x, m)};
+    }
+    const VerificationCase& c_;
+};
+
+// A P1 field that is not finite in one tet (at its quadrature points, or only at its
+// vertices), to check that the evaluator rejects it.
+class HoleField final : public SolutionField {
+public:
+    HoleField(const MeshProperties& mesh, const std::vector<double>& u, uint32_t hole, bool vertices_only = false)
+        : SolutionField(mesh), p1_(mesh, u), hole_(hole), vertices_only_(vertices_only) {}
+
+private:
+    FieldValue value_at(uint32_t element, const std::array<double, 4>& b, const Vec3& x) const override {
+        if (element == hole_ && !vertices_only_) return {std::numeric_limits<double>::infinity(), {0, 0, 0}};
+        return p1_.evaluate(element, b, x);
+    }
+    double vertex_value_at(uint32_t element, int vertex) const override {
+        if (element == hole_ && vertices_only_) return std::numeric_limits<double>::quiet_NaN();
+        return p1_.vertex_value(element, vertex);
+    }
+    P1NodalField p1_;
+    uint32_t     hole_;
+    bool         vertices_only_;
+};
+
+// A case given by formulas, for exact solutions that no real case has (not finite somewhere,
+// or huge). Its mesh check finds no geometry mismatches.
+class FormulaCase final : public VerificationCase {
+public:
+    FormulaCase(std::function<double(const Vec3&)> u, std::function<Vec3(const Vec3&)> grad, double default_radius = 0)
+        : u_(std::move(u)), grad_(std::move(grad)) {
+        problem_.materials = {{"a", 1, 0, false, std::nullopt}};
+        problem_.default_exclusion_radius = default_radius;
+    }
+    std::string_view name() const override { return "formula"; }
+
+private:
+    double exact_u(const Vec3& x, std::size_t) const override { return u_(x); }
+    Vec3   exact_grad(const Vec3& x, std::size_t) const override { return grad_(x); }
+    std::vector<std::string> geometry_mismatches(const MeshProperties&, const std::vector<std::optional<std::size_t>>&) const override {
+        return {};
+    }
+    std::function<double(const Vec3&)> u_;
+    std::function<Vec3(const Vec3&)>   grad_;
+};
+
+double reaction_of(const MeshProperties& mesh, uint16_t m) {
+    const auto& mat = mesh.materials[m];
+    return mesh.screened && mat.screening_length > 0 ? mat.eps_r / (mat.screening_length * mat.screening_length) : 0;
+}
+
+// element_energy_squared = eps |grad e|^2 + c e^2 tet by tet, and the same for the exact norms
+// (a single-material mesh, or `uniform` false to skip the totals).
+// The outputs are self-contained: every Info sum, maximum and count is recomputed from them.
+void check_energy_identity(int line, const MeshProperties& mesh, const ErrorEvaluationResult& r, bool uniform) {
+    const std::size_t n = mesh.elements.size();
+    for (const auto* v : {&r.element_l2_squared, &r.element_h1_squared, &r.element_energy_squared, &r.element_l2_exact_squared,
+                          &r.element_h1_exact_squared, &r.element_energy_exact_squared, &r.element_measured_volume})
+        check_near(line, static_cast<double>(v->size()), static_cast<double>(n), 0);
+    check_near(line, static_cast<double>(r.element_kind.size()), static_cast<double>(n), 0);
+    double sums[7] = {0, 0, 0, 0, 0, 0, 0};
+    uint64_t excluded = 0, metal = 0;
+    for (std::size_t k = 0; k < n; ++k) {
+        const uint16_t m = mesh.elements[k].material;
+        const double eps = mesh.materials[m].eps_r, c = reaction_of(mesh, m);
+        const double expected = eps * r.element_h1_squared[k] + c * r.element_l2_squared[k];
+        check_near(line, r.element_energy_squared[k], expected, 1e-12 * (std::abs(expected) + 1e-300));
+        const double expected_exact = eps * r.element_h1_exact_squared[k] + c * r.element_l2_exact_squared[k];
+        check_near(line, r.element_energy_exact_squared[k], expected_exact, 1e-12 * (std::abs(expected_exact) + 1e-300));
+        excluded += r.element_kind[k] == ErrorEvaluationResult::Excluded;
+        metal += r.element_kind[k] == ErrorEvaluationResult::Metal;
+        sums[0] += r.element_l2_squared[k];
+        sums[1] += r.element_h1_squared[k];
+        sums[2] += r.element_energy_squared[k];
+        sums[3] += r.element_l2_exact_squared[k];
+        sums[4] += r.element_h1_exact_squared[k];
+        sums[5] += r.element_energy_exact_squared[k];
+        sums[6] += r.element_measured_volume[k];
+    }
+    const double totals[7] = {r.info.l2_error, r.info.h1_error, r.info.energy_error, r.info.l2_exact,
+                              r.info.h1_exact, r.info.energy_exact, std::sqrt(r.info.measured_volume)};
+    for (int i = 0; i < 7; ++i) check_near(line, sums[i], totals[i] * totals[i], 1e-12 * (sums[i] + 1e-300));
+    check_near(line, static_cast<double>(excluded), static_cast<double>(r.info.excluded_elements), 0);
+    check_near(line, static_cast<double>(metal), static_cast<double>(r.info.metal_elements), 0);
+    double max_error = 0;
+    for (const double e : r.node_error)
+        if (!std::isnan(e)) max_error = std::max(max_error, std::abs(e));
+    check_near(line, max_error, std::max(r.info.max_error, r.info.metal_potential_error), 0);
+    if (uniform) {
+        const double eps = mesh.materials[0].eps_r, c = reaction_of(mesh, 0);
+        check_near(line, r.info.energy_exact * r.info.energy_exact,
+                   eps * r.info.h1_exact * r.info.h1_exact + c * r.info.l2_exact * r.info.l2_exact,
+                   1e-12 * r.info.energy_exact * r.info.energy_exact);
+    }
+}
+#define CHECK_ENERGY_IDENTITY(mesh, r, uniform) check_energy_identity(__LINE__, mesh, r, uniform)
 
 // ---------------------------------------------------------------- input files and meshes
 
@@ -545,7 +743,28 @@ void test_meshes(const fs::path& dir) {
     // Charges, refinement around them, shells and the image boxes.
     {
         SphericalLayersCase c({{dielectric("core", 2, 3.9, 2), dielectric("shell", 2, 11.7, 2)}, 0, std::nullopt, dirichlet0, -1, true});
-        CHECK_MATCHES(mesh_case(c, dir, "ball", 0.8), c);
+        const MeshProperties ball = mesh_case(c, dir, "ball", 0.8);
+        CHECK_MATCHES(ball, c);
+        // On an imported mesh: the case's default radius excludes the tets around the charge.
+        const std::vector<double> u = interpolate(ball, c);
+        const ErrorEvaluationResult e = ErrorEvaluator().evaluate(P1NodalField(ball, u), c);
+        CHECK(e.exclusion_radius == c.problem().default_exclusion_radius && e.info.excluded_elements > 0);
+        CHECK(e.info.warnings.empty() && e.info.energy_error > 0 && e.info.energy_error < e.info.energy_exact);
+        CHECK(e.info.max_error < 1e-12);   // the interpolant is exact at the nodes
+        // Whole tets are excluded, so a finer mesh measures more of the region near the ball
+        // (its measured volume grows) and absolute errors of two meshes are not comparable;
+        // the relative energy error, measured on the same region as its exact norm, falls.
+        const ErrorEvaluator far({2.0, 4, true});
+        const MeshProperties fine = mesh_case(c, dir, "ball_fine", 0.4);
+        const std::vector<double> u_fine = interpolate(fine, c);
+        const auto coarse_info = far.evaluate(P1NodalField(ball, u), c).info;
+        const auto fine_info = far.evaluate(P1NodalField(fine, u_fine), c).info;
+        CHECK(fine_info.measured_volume > coarse_info.measured_volume);
+        const double ratio = (coarse_info.energy_error / coarse_info.energy_exact) / (fine_info.energy_error / fine_info.energy_exact);
+        if (!(ratio > 1.3)) {
+            std::cerr << "FAILED: relative energy error fell only by " << ratio << " from h 0.8 to 0.4\n";
+            ++failures;
+        }
         SphericalLayersCase shell({{dielectric("shell", 3, 3.9)}, 1, robin(0.5, 0), dirichlet(1), 0, true});
         CHECK_MATCHES(mesh_case(shell, dir, "shell", 0.8), shell);
         GroundedBallImageCase g({5, 3.9, -1, {1, 0.5, -0.5}});
@@ -568,15 +787,329 @@ void test_meshes(const fs::path& dir) {
     }
 }
 
+void test_error_planar() {
+    const ErrorEvaluator evaluator;
+    const std::array<BC, 6> ends_robin{dirichlet(0), robin(0.5, 0.1), neumann(0), neumann(0), neumann(0), neumann(0)};
+
+    // A floating metal between two dielectrics: u is piecewise linear with kinks on tet faces,
+    // so its interpolant is exact.
+    PlanarLayersCase c({{dielectric("left", 0.25, 2), metal("plate", 0.5), dielectric("right", 0.25, 5)}, dirichlet(0), robin(0.5, 0.1), 1, 1, true});
+    const auto layer = [](const Vec3& x) -> uint16_t { return x[0] < 0.25 ? 0 : x[0] < 0.75 ? 1 : 2; };
+    const MeshProperties mesh = box_mesh(c, 4, {0, 0, 0}, {1, 1, 1}, layer, ends_robin);
+    CHECK_MATCHES(mesh, c);
+    const std::vector<double> exact = interpolate(mesh, c);
+    const ErrorEvaluationResult e = evaluator.evaluate(P1NodalField(mesh, exact), c);
+    CHECK(e.info.l2_error < 1e-13 && e.info.h1_error < 1e-12 && e.info.energy_error < 1e-12 && e.info.max_error < 1e-14);
+    CHECK(e.info.metal_potential_error < 1e-14 && e.info.metal_elements == 6 * 32);
+    CHECK_NEAR(e.info.measured_volume, 0.5, 1e-13);   // the metal is not measured
+    CHECK(e.info.l2_exact > 0 && e.info.h1_exact > 0 && e.info.energy_exact > e.info.h1_exact);
+    CHECK(e.info.excluded_elements == 0 && e.info.skipped_points == 0 && e.info.warnings.empty());
+    CHECK(e.element_l2_squared.size() == mesh.elements.size() && e.element_energy_squared.size() == mesh.elements.size());
+    CHECK(e.node_error.size() == mesh.nodes.size());
+    for (const double v : e.node_error) CHECK(std::isfinite(v));   // every node is in a measured or metal tet
+    CHECK_ENERGY_IDENTITY(mesh, e, false);
+
+    // A constant offset is exactly that error; unscreened, it costs no energy.
+    std::vector<double> shifted = exact;
+    for (auto& v : shifted) v += 1e-3;
+    const ErrorEvaluationResult s = evaluator.evaluate(P1NodalField(mesh, shifted), c);
+    CHECK_NEAR(s.info.l2_error, 1e-3 * std::sqrt(0.5), 1e-14);
+    CHECK_NEAR(s.info.max_error, 1e-3, 1e-14);
+    CHECK_NEAR(s.info.metal_potential_error, 1e-3, 1e-14);
+    CHECK(s.info.h1_error < 1e-11 && s.info.energy_error < 1e-11);
+
+    // A screened slab: the energy norm weighs eps |grad e|^2 + c e^2, and the interpolation
+    // error converges at second order in L2 and first order in H1 and energy.
+    PlanarLayersCase slab({{dielectric("doped", 1, 11.7, 0.5)}, dirichlet(0.3), dirichlet(1.7), 1, 1, true});
+    const std::array<BC, 6> ends{dirichlet(0.3), dirichlet(1.7), neumann(0), neumann(0), neumann(0), neumann(0)};
+    const auto one = [](const Vec3&) -> uint16_t { return 0; };
+    std::vector<ErrorEvaluationResult> runs;
+    for (const int n : {4, 8}) {
+        const MeshProperties m = box_mesh(slab, n, {0, 0, 0}, {1, 1, 1}, one, ends);
+        CHECK_MATCHES(m, slab);
+        const std::vector<double> u = interpolate(m, slab);
+        runs.push_back(evaluator.evaluate(P1NodalField(m, u), slab));
+        CHECK_ENERGY_IDENTITY(m, runs.back(), true);
+        // The exact field itself has no error, whatever the quadrature.
+        const ErrorEvaluationResult zero = ErrorEvaluator({-1, 7, true}).evaluate(ExactField(m, slab), slab);
+        CHECK(zero.info.l2_error == 0 && zero.info.h1_error == 0 && zero.info.energy_error == 0 && zero.info.max_error == 0);
+        CHECK_NEAR(zero.info.energy_exact, runs.back().info.energy_exact, 1e-3 * zero.info.energy_exact);
+    }
+    const double rate_l2 = std::log2(runs[0].info.l2_error / runs[1].info.l2_error);
+    const double rate_h1 = std::log2(runs[0].info.h1_error / runs[1].info.h1_error);
+    const double rate_energy = std::log2(runs[0].info.energy_error / runs[1].info.energy_error);
+    CHECK(rate_l2 > 1.8 && rate_l2 < 2.2);
+    CHECK(rate_h1 > 0.9 && rate_h1 < 1.2);
+    CHECK(rate_energy > 0.9 && rate_energy < 1.2);
+
+    // Without screening on the mesh the energy is eps |grad e|^2 alone (check_mesh off: the
+    // mesh no longer matches the case).
+    MeshProperties flat = box_mesh(slab, 4, {0, 0, 0}, {1, 1, 1}, one, ends);
+    flat.screened = false;
+    const std::vector<double> u4 = interpolate(flat, slab);
+    CHECK_INVALID(evaluator.evaluate(P1NodalField(flat, u4), slab), "does not match case 'planar_layers'");
+    const ErrorEvaluationResult unscreened = ErrorEvaluator({-1, 4, false}).evaluate(P1NodalField(flat, u4), slab);
+    CHECK_NEAR(unscreened.info.energy_error, std::sqrt(11.7) * unscreened.info.h1_error, 1e-12 * unscreened.info.energy_error);
+    CHECK_NEAR(unscreened.info.l2_error, runs[0].info.l2_error, 1e-15);
+
+    // A mesh of another case: rejected, unless the check is off and the names still match.
+    PlanarLayersCase other({{dielectric("left", 0.25, 3), metal("plate", 0.5), dielectric("right", 0.25, 5)}, dirichlet(0), robin(0.5, 0.1), 1, 1, true});
+    CHECK_INVALID(evaluator.evaluate(P1NodalField(mesh, exact), other), "eps_r");
+    CHECK(ErrorEvaluator({-1, 4, false}).evaluate(P1NodalField(mesh, exact), other).info.l2_error > 0);
+    CHECK_INVALID(ErrorEvaluator({-1, 4, false}).evaluate(P1NodalField(mesh, exact), slab), "which case 'planar_layers' does not have");
+}
+
+void test_error_charges() {
+    // Half space with a Neumann plane: a box [-4, 4]^2 x [0, 6] with the charge at (0, 0, 2),
+    // which is a node of the 6 x 6 x 6 grid.
+    HalfSpaceImageCase h({1, 2, -1, 2, 4, 6, HalfSpaceImageCase::Plane::Neumann, true});
+    const std::array<BC, 6> sides{dirichlet0, dirichlet0, dirichlet0, dirichlet0, neumann(0), dirichlet0};
+    const auto one = [](const Vec3&) -> uint16_t { return 0; };
+    const MeshProperties mesh = box_mesh(h, 6, {-4, -4, 0}, {4, 4, 6}, one, sides);
+    CHECK_MATCHES(mesh, h);
+    const std::vector<double> u = interpolate(mesh, h);
+    const P1NodalField field(mesh, u);
+    const Vec3 charge = h.problem().charges[0].position;
+    uint32_t charge_node = 0;
+    while (verification_distance(mesh.nodes[charge_node], charge) > 0) ++charge_node;
+
+    // r0 = 1: exactly the tets MeshLocator::query_sphere finds are left out (as AMR's
+    // exclude_radius does), and so are the nodes that only belong to them.
+    const ErrorEvaluationResult e1 = ErrorEvaluator({1.0, 4, true}).evaluate(field, h);
+    const std::vector<uint32_t> hits = MeshLocator(mesh).query_sphere(charge, 1.0);
+    CHECK(e1.exclusion_radius == 1 && e1.info.excluded_elements == hits.size() && !hits.empty());
+    std::vector<bool> excluded(mesh.elements.size(), false), measured_node(mesh.nodes.size(), false);
+    for (const uint32_t k : hits) excluded[k] = true;
+    double measured_volume = 0;
+    for (std::size_t k = 0; k < mesh.elements.size(); ++k) {
+        if (excluded[k]) {
+            CHECK(e1.element_l2_squared[k] == 0 && e1.element_h1_squared[k] == 0 && e1.element_energy_squared[k] == 0);
+            continue;
+        }
+        CHECK(e1.element_l2_squared[k] > 0);
+        measured_volume += signed_volume(mesh, mesh.elements[k].node);
+        for (const uint32_t n : mesh.elements[k].node) measured_node[n] = true;
+    }
+    CHECK_NEAR(e1.info.measured_volume, measured_volume, 1e-10);
+    for (std::size_t n = 0; n < mesh.nodes.size(); ++n) {
+        CHECK(std::isnan(e1.node_error[n]) == !measured_node[n]);
+        if (verification_distance(mesh.nodes[n], charge) <= 1) CHECK(std::isnan(e1.node_error[n]));
+    }
+    CHECK_ENERGY_IDENTITY(mesh, e1, true);
+    CHECK(e1.info.skipped_points == 0);
+    bool bound = false, divergent = false;
+    for (const auto& w : e1.info.warnings) {
+        bound = bound || w.find("boundary_error_bound") != std::string::npos;
+        divergent = divergent || w.find("no exclusion radius") != std::string::npos;
+    }
+    CHECK(bound && !divergent);
+
+    // A larger radius measures a subset, so every norm shrinks; the case default is used when
+    // none is given.
+    const ErrorEvaluationResult e2 = ErrorEvaluator({2.0, 4, true}).evaluate(field, h);
+    CHECK(e2.info.excluded_elements > e1.info.excluded_elements && e2.info.measured_volume < e1.info.measured_volume);
+    CHECK(e2.info.l2_error <= e1.info.l2_error && e2.info.energy_error <= e1.info.energy_error);
+    CHECK(e2.info.energy_exact < e1.info.energy_exact);
+    CHECK(ErrorEvaluator().evaluate(field, h).exclusion_radius == h.problem().default_exclusion_radius);
+
+    // r0 = 0: nothing is excluded, the node on the charge is not measured, and the warning
+    // says the H1 and energy norms diverge.
+    const ErrorEvaluationResult e0 = ErrorEvaluator({0.0, 4, true}).evaluate(field, h);
+    CHECK(e0.info.excluded_elements == 0 && std::isnan(e0.node_error[charge_node]));
+    CHECK(e0.info.l2_error > e1.info.l2_error && e0.info.energy_exact > e1.info.energy_exact);
+    divergent = false;
+    for (const auto& w : e0.info.warnings) divergent = divergent || w.find("no exclusion radius") != std::string::npos;
+    CHECK(divergent);
+
+    // A computed field that is not finite is an error, at a quadrature point or at a measured
+    // node, never skipped as if it were the exact solution's singularity.
+    CHECK(!excluded[0]);
+    CHECK_INVALID(ErrorEvaluator({1.0, 4, true}).evaluate(HoleField(mesh, u, 0), h), "computed field is not finite at a quadrature point of tet 0");
+    CHECK_INVALID(ErrorEvaluator({1.0, 4, true}).evaluate(HoleField(mesh, u, 0, true), h), "computed field is not finite at node");
+    CHECK_INVALID(ErrorEvaluator({0.0, 4, true}).evaluate(HoleField(mesh, u, 0), h), "computed field is not finite");
+
+    // Two media: the energy weighs each tet with its own eps and c.
+    DielectricInterfaceCase i({1, 4, 2, -1, 2, 4, 3, true});
+    const auto side = [](const Vec3& x) -> uint16_t { return x[2] > 0 ? 0 : 1; };
+    MeshProperties two = box_mesh(i, 6, {-4, -4, -3}, {4, 4, 3}, side, {dirichlet0, dirichlet0, dirichlet0, dirichlet0, dirichlet0, dirichlet0});
+    // box_mesh's material indices are the case's: check that they are named upper / lower.
+    CHECK(i.problem().materials[0].name == "upper" && i.problem().materials[1].name == "lower");
+    CHECK_MATCHES(two, i);
+    const std::vector<double> ui = interpolate(two, i);
+    const ErrorEvaluationResult ei = ErrorEvaluator({1.0, 4, true}).evaluate(P1NodalField(two, ui), i);
+    CHECK(ei.info.energy_error > 0 && ei.info.excluded_elements > 0);
+    CHECK_ENERGY_IDENTITY(two, ei, false);
+    const ErrorEvaluationResult exact_i = ErrorEvaluator({1.0, 4, true}).evaluate(ExactField(two, i), i);
+    CHECK(exact_i.info.l2_error == 0 && exact_i.info.energy_error == 0 && exact_i.info.energy_exact > 0);
+}
+
+void test_error_validation() {
+    CHECK_INVALID(ErrorEvaluator(ErrorEvaluator::Settings{-1, 99, true}), "quadrature_degree");
+    CHECK_INVALID(ErrorEvaluator(ErrorEvaluator::Settings{std::nan(""), 4, true}), "must be finite");
+    CHECK_INVALID(ErrorEvaluator(ErrorEvaluator::Settings{1e200, 4, true}), "overflows");
+
+    PlanarLayersCase c({{dielectric("a", 1, 1)}, dirichlet(0), dirichlet(1), 1, 1, true});
+    MeshProperties tet;
+    tet.nodes = {{0.1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    tet.elements = {{{0, 1, 2, 3}, 0}};
+    tet.materials = c.problem().materials;
+    tet.neighbours = {MeshProperties::no_neighbours};
+    const std::vector<double> nan_u{std::nan(""), 0, 0, 0};
+    CHECK_INVALID(P1NodalField(tet, nan_u), "non-finite");
+    const std::vector<double> short_u{0, 0, 0};
+    CHECK_INVALID(P1NodalField(tet, short_u), "3 values for 4 nodes");
+
+    // P1 reproduces a linear function and its gradient exactly.
+    std::vector<double> linear;
+    for (const auto& p : tet.nodes) linear.push_back(0.5 + 2 * p[0] - 3 * p[1] + 0.25 * p[2]);
+    const P1NodalField p1(tet, linear);
+    const std::array<double, 4> b{0.1, 0.2, 0.3, 0.4};
+    Vec3 x{0, 0, 0};
+    for (int i = 0; i < 4; ++i)
+        for (int d = 0; d < 3; ++d) x[d] += b[i] * tet.nodes[i][d];
+    const FieldValue v = p1.evaluate(0, b, x);
+    CHECK_NEAR(v.u, 0.5 + 2 * x[0] - 3 * x[1] + 0.25 * x[2], 1e-14);
+    CHECK_NEAR(v.grad_u[0], 2, 1e-13);
+    CHECK_NEAR(v.grad_u[1], -3, 1e-13);
+    CHECK_NEAR(v.grad_u[2], 0.25, 1e-13);
+    CHECK(p1.vertex_value(0, 2) == linear[2] && &p1.mesh() == &tet && &p1.values() == &linear);
+    CHECK_INVALID(p1.evaluate(1, b, x), "out of range");
+    CHECK_INVALID(p1.vertex_value(0, 4), "vertex must be 0..3");
+    // The default vertex_value of a SolutionField evaluates at the vertex.
+    CHECK_NEAR(ExactField(tet, c).vertex_value(0, 1), c.u(tet.nodes[1], 0), 0);
+
+    // A bad mesh is rejected even without the mesh check.
+    const ErrorEvaluator unchecked({-1, 4, false});
+    MeshProperties bad_material = tet;
+    bad_material.elements[0].material = 3;
+    CHECK_INVALID(unchecked.evaluate(P1NodalField(bad_material, linear), c), "names material 3");
+    MeshProperties inverted = tet;
+    std::swap(inverted.elements[0].node[0], inverted.elements[0].node[1]);
+    CHECK_INVALID(unchecked.evaluate(P1NodalField(inverted, linear), c), "positive volume");
+    // A single tet with untagged faces is not the case's mesh.
+    CHECK_INVALID(ErrorEvaluator().evaluate(P1NodalField(tet, linear), c), "outer tet faces have no boundary condition");
+
+    // Malformed meshes are rejected before mesh_mismatches reads them, with and without the
+    // mesh check, and mesh_mismatches itself throws instead of reading out of range.
+    for (const bool check : {true, false}) {
+        const ErrorEvaluator evaluator({-1, 4, check});
+        MeshProperties m = tet;
+        m.boundary_elements = {{{0, 1, 7}, 0}};
+        m.boundary_conditions = c.problem().boundary_conditions;
+        const P1NodalField bad_node_field(m, linear);
+        CHECK_INVALID(evaluator.evaluate(bad_node_field, c), "boundary triangle 0 names node 7");
+        m.boundary_elements = {{{0, 1, 2}, 9}};
+        const P1NodalField bad_bc_field(m, linear);
+        CHECK_INVALID(evaluator.evaluate(bad_bc_field, c), "names boundary condition 9");
+        MeshProperties eps = tet;
+        eps.materials[0].eps_r = 0;
+        const P1NodalField eps_field(eps, linear);
+        CHECK_INVALID(evaluator.evaluate(eps_field, c), "finite eps_r > 0");
+        MeshProperties screening = tet;
+        screening.materials[0].screening_length = -1;
+        const P1NodalField screening_field(screening, linear);
+        CHECK_INVALID(evaluator.evaluate(screening_field, c), "screening_length >= 0");
+        screening.materials[0].screening_length = std::numeric_limits<double>::infinity();
+        CHECK_INVALID(evaluator.evaluate(screening_field, c), "screening_length >= 0");
+    }
+    {
+        MeshProperties m = tet;
+        m.elements[0].node[2] = 11;
+        CHECK_INVALID(mesh_mismatches(m, c), "tet 0 names node 11");
+        m = tet;
+        m.elements[0].material = 5;
+        CHECK_INVALID(mesh_mismatches(m, c), "tet 0 names material 5");
+        m = tet;
+        m.boundary_elements = {{{0, 1, 4}, 0}};
+        m.boundary_conditions = c.problem().boundary_conditions;
+        CHECK_INVALID(mesh_mismatches(m, c), "boundary triangle 0 names node 4");
+        m.boundary_elements = {{{0, 1, 2}, 3}};
+        CHECK_INVALID(mesh_mismatches(m, c), "names boundary condition 3");
+        // The spherical check reads the nodes of every tet and triangle too.
+        SphericalLayersCase ball({{dielectric("a", 2, 1)}, 0, std::nullopt, dirichlet(1), 0, true});
+        m = tet;
+        m.elements[0].node[0] = 4;
+        CHECK_INVALID(mesh_mismatches(m, ball), "tet 0 names node 4");
+    }
+
+    // The exclusion radius is checked after the case default is resolved, also unchecked.
+    const auto linear_u = [](const Vec3& x) { return 0.5 + 2 * x[0] - 3 * x[1] + 0.25 * x[2]; };
+    const auto linear_grad = [](const Vec3&) { return Vec3{2, -3, 0.25}; };
+    for (const double radius : {-1.0, 1e200, std::numeric_limits<double>::infinity()}) {
+        FormulaCase f(linear_u, linear_grad, radius);
+        CHECK_INVALID(unchecked.evaluate(p1, f), "exclusion radius");
+    }
+    {
+        FormulaCase f(linear_u, linear_grad, 0.25);
+        const ErrorEvaluationResult r = unchecked.evaluate(p1, f);
+        CHECK(r.exclusion_radius == 0.25 && r.info.l2_error < 1e-15 && r.info.excluded_elements == 0);
+        CHECK_ENERGY_IDENTITY(tet, r, true);
+    }
+
+    // The exact solution not finite: skipped (and its weight not measured) only without an
+    // exclusion radius; with one, it is a bug in the case, not a charge.
+    {
+        FormulaCase nan_inside([&](const Vec3& x) { return x[0] > 0.3 ? std::nan("") : linear_u(x); }, linear_grad);
+        CHECK_THROWS(std::runtime_error, ErrorEvaluator({0.5, 4, false}).evaluate(p1, nan_inside), "exact solution is not finite");
+        const ErrorEvaluationResult r = ErrorEvaluator({0.0, 4, false}).evaluate(p1, nan_inside);
+        CHECK(r.info.skipped_points > 0 && r.info.skipped_points < tet_rule(4).size());
+        CHECK(r.info.measured_volume > 0 && r.info.measured_volume < signed_volume(tet, tet.elements[0].node));
+        CHECK(std::isnan(r.node_error[1]) && !std::isnan(r.node_error[2]));   // node 1 is at x = 1
+        CHECK_ENERGY_IDENTITY(tet, r, true);
+    }
+
+    // Norms that overflow are an error, never an infinite (JSON null) result.
+    {
+        FormulaCase huge([](const Vec3&) { return 1e200; }, [](const Vec3&) { return Vec3{0, 0, 0}; });
+        CHECK_THROWS(std::overflow_error, unchecked.evaluate(p1, huge), "overflows");
+        FormulaCase steep([](const Vec3&) { return 0.0; }, [](const Vec3&) { return Vec3{1e160, 0, 0}; });
+        CHECK_THROWS(std::overflow_error, unchecked.evaluate(p1, steep), "overflows");
+    }
+}
+
+// Quadrature points exactly on the charge (r0 = 0) are skipped, and the measured volume is the
+// weight of the points that were measured, not the whole tet.
+void test_error_skipped_points() {
+    SphericalLayersCase ball({{dielectric("ball", 10, 3.9, 2)}, 0, std::nullopt, dirichlet(1), -1, true});
+    MeshProperties tet;
+    tet.nodes = {{1, 1, 1}, {-1, 1, -1}, {1, -1, -1}, {-1, -1, 1}};   // centroid exactly at the charge
+    tet.elements = {{{0, 1, 2, 3}, 0}};
+    tet.materials = ball.problem().materials;
+    tet.neighbours = {MeshProperties::no_neighbours};
+    const std::vector<double> u = interpolate(tet, ball);
+    const P1NodalField field(tet, u);
+    const auto rule = tet_rule(7);   // has a point at the centroid
+    double centroid_weight = 0;
+    for (const auto& q : rule)
+        if (q.barycentric == std::array<double, 4>{0.25, 0.25, 0.25, 0.25}) centroid_weight = q.weight;
+    CHECK(centroid_weight > 0);
+    const ErrorEvaluationResult r = ErrorEvaluator({0.0, 7, false}).evaluate(field, ball);
+    const double volume = signed_volume(tet, tet.elements[0].node);
+    CHECK(r.info.skipped_points == 1);
+    CHECK_NEAR(r.info.measured_volume, (1 - centroid_weight) * volume, 1e-14);
+    CHECK_NEAR(r.element_measured_volume[0], r.info.measured_volume, 0);
+    CHECK(std::isfinite(r.info.l2_error) && std::isfinite(r.info.energy_exact));
+    CHECK_ENERGY_IDENTITY(tet, r, true);
+    // The case default (1 nm) excludes the tet as a whole.
+    const ErrorEvaluationResult d = ErrorEvaluator({-1, 7, false}).evaluate(field, ball);
+    CHECK(d.exclusion_radius == 1 && d.info.excluded_elements == 1 && d.info.measured_volume == 0);
+    CHECK(d.element_kind[0] == ErrorEvaluationResult::Excluded);
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / "poisson_test_verification";
     fs::create_directories(dir);
     try {
         test_planar();
         test_spherical();
+        test_layer_extension();
         test_images();
         test_regressions();
         test_inputs_without_gmsh();
+        test_error_planar();
+        test_error_charges();
+        test_error_validation();
+        test_error_skipped_points();
         if (have_gmsh()) test_meshes(dir);
         else std::cout << "gmsh not found: skipping the mesh tests\n";
     } catch (const std::exception& error) {

@@ -42,6 +42,7 @@ std::size_t VerificationCase::material_index(std::string_view name) const {
 }
 
 std::vector<std::string> mesh_mismatches(const MeshProperties& mesh, const VerificationCase& c) {
+    require_valid_indices("mesh_mismatches", mesh);
     const VerificationProblem& problem = c.problem();
     std::vector<std::string> out;
 

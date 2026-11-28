@@ -32,7 +32,7 @@ ctest --test-dir build --output-on-failure
 ## Stage CLI and caching runner
 
 Each implemented stage has a thin C++ CLI binary under `cli/<stage>/`
-(`poisson_import`, `poisson_adapt`, `poisson_case`) that writes deterministic HDF5 data
+(`poisson_import`, `poisson_adapt`, `poisson_case`, `poisson_diff`, `poisson_mesh_stats`) that writes deterministic HDF5 data
 files and separate JSON `Info` sidecars:
 
 ```bash
@@ -79,8 +79,8 @@ evaluate(saved, analysis).save_csv("results/sweep_analysis.csv")
 
 Build the mesh of a problem with a known exact solution (needs `gmsh`; see
 [src/verification/architecture.md](src/verification/architecture.md) for the cases and their
-parameters). Comparing a solution with it waits for the `Solution` format
-([issue #6](https://github.com/dmglushko/poisson/issues/6)).
+parameters). `run.diff_solution(mesh, nodal_field, case)` measures a nodal solution against
+the exact one (L2, H1 and energy norms), and `run.mesh_stats(mesh)` the mesh quality.
 
 ```python
 from poisson_runner import Case, compare, dirichlet, run_experiment
@@ -95,6 +95,24 @@ def meshes(run):
     return {"mesh": run.case_mesh(slab, h_max=h), "case": slab}   # poisson_case -> gmsh -> poisson_import
 
 run_experiment(meshes).save("results/slab_meshes")
+```
+
+Review a saved AMR run (one that returned `amr_loop(...)`'s outputs) with
+`poisson_runner.analysis`: cached error and mesh-quality stages per cycle, tables, fitted
+rates, checks, a Markdown digest and an interactive chart (see
+[python/poisson_runner/architecture.md](python/poisson_runner/architecture.md#analysis-of-saved-runs-analysis)):
+
+```python
+from poisson_runner import load_run
+from poisson_runner.analysis import (branch_table, check_invariants, cycle_table, evaluate_cycles,
+                                     format_review_digest, save_review)
+
+saved = load_run("results/amr_sweep")
+cycles = cycle_table(saved, evaluation=evaluate_cycles(saved, exclusion_radius=1.0))
+branches = branch_table(cycles)
+checks = check_invariants(cycles, saved=saved)
+save_review("results/amr_sweep_review", cycles=cycles, branches=branches, checks=checks,
+            digest=format_review_digest(branches, checks, group_by="estimator"))
 ```
 
 To run an experiment on the DelftBlue cluster as parallel Slurm jobs, end the script with

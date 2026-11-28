@@ -412,6 +412,10 @@ PlanarLayersCase::PlanarLayersCase(Settings settings) : settings_(std::move(sett
     problem_.geometry = geo.str();
 }
 
+// The layer's own formula everywhere, also slightly outside the layer (rounding of a node on
+// a flat interface): u and its derivative are evaluated at the same x, so exact_grad is always
+// the gradient of exact_u, and the overshoot is at most the geometry tolerance, so the
+// continuation of exp(-+x / lambda) cannot grow.
 double PlanarLayersCase::exact_u(const std::array<double, 3>& x, std::size_t material) const {
     return layer_value(Geometry::Planar, solution_->layers[material], x[0]);
 }
@@ -512,12 +516,19 @@ SphericalLayersCase::SphericalLayersCase(Settings settings) : settings_(std::mov
 }
 
 // A meshed sphere puts points of a layer slightly outside it (a shell tet on a flat facet of
-// its inner sphere). There the layer's formula is taken at the nearest radius of the layer:
-// extending it instead would overflow for strong screening (exp(k * depth)).
+// its inner sphere lies partly inside that sphere). There the layer's formula is extended
+// linearly in r from the nearest radius r_c of the layer:
+//     u(r) = u(r_c) + u'(r_c) (r - r_c),   grad u = u'(r_c) x / |x|,
+// which is C^1 across the sphere, agrees with the analytical continuation to O((r - r_c)^2),
+// keeps exact_grad the exact gradient of exact_u, and cannot overflow for strong screening
+// (the analytical continuation grows like exp(k (r_c - r))).
 double SphericalLayersCase::exact_u(const std::array<double, 3>& x, std::size_t material) const {
     const auto& layer = solution_->layers[material];
-    const double r = std::clamp(radius(x), layer.start, layer.end);
-    return layer_value(Geometry::Spherical, layer, r);
+    const double r = radius(x);
+    const double rc = std::clamp(r, layer.start, layer.end);
+    const double u = layer_value(Geometry::Spherical, layer, rc);
+    if (r == rc) return u;
+    return u + layer_derivative(Geometry::Spherical, layer, rc) * (r - rc);
 }
 
 std::array<double, 3> SphericalLayersCase::exact_grad(const std::array<double, 3>& x, std::size_t material) const {

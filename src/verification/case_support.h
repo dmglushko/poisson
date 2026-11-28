@@ -107,6 +107,11 @@ std::pair<double, double> radius_range(const std::array<Vec3, N>& points) {
     return {lo, hi};
 }
 
+// Throws std::invalid_argument ("<where>: ...") if a tet names a node or material out of
+// range, or a boundary triangle names a node or boundary condition out of range, so the
+// geometry checks below can index the mesh safely.
+void require_valid_indices(std::string_view where, const MeshProperties& mesh);
+
 // Geometry checks shared by the cases (see mesh_mismatches). Flat cases know exactly where
 // each face and region is: `condition_on` gives the condition the case puts on a triangle
 // (empty if the triangle is not on the case's boundary), `fits` whether a tet lies in a

@@ -133,6 +133,31 @@ std::string geo_physicals(const char* kind, const std::vector<PhysicalGroup>& gr
     return out.str();
 }
 
+void require_valid_indices(std::string_view where, const MeshProperties& mesh) {
+    const std::size_t nodes = mesh.nodes.size();
+    for (std::size_t k = 0; k < mesh.elements.size(); ++k) {
+        const auto& element = mesh.elements[k];
+        for (const uint32_t n : element.node)
+            if (n >= nodes)
+                invalid(where, "tet " + std::to_string(k) + " names node " + std::to_string(n) + ", but the mesh has " +
+                                   std::to_string(nodes));
+        if (element.material >= mesh.materials.size())
+            invalid(where, "tet " + std::to_string(k) + " names material " + std::to_string(element.material) +
+                               ", but the mesh has " + std::to_string(mesh.materials.size()));
+    }
+    for (std::size_t b = 0; b < mesh.boundary_elements.size(); ++b) {
+        const auto& element = mesh.boundary_elements[b];
+        for (const uint32_t n : element.node)
+            if (n >= nodes)
+                invalid(where, "boundary triangle " + std::to_string(b) + " names node " + std::to_string(n) +
+                                   ", but the mesh has " + std::to_string(nodes));
+        if (element.boundary_condition >= mesh.boundary_conditions.size())
+            invalid(where, "boundary triangle " + std::to_string(b) + " names boundary condition " +
+                               std::to_string(element.boundary_condition) + ", but the mesh has " +
+                               std::to_string(mesh.boundary_conditions.size()));
+    }
+}
+
 std::vector<std::string> flat_geometry_mismatches(
     const MeshProperties& mesh, const std::vector<std::optional<std::size_t>>& material,
     const std::function<std::optional<BoundaryCondition>(const std::array<Vec3, 3>&)>& condition_on,

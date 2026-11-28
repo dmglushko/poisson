@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .cache import Artifact, Cache, CacheMode, file_signature, normalize_cache_mode
 from .hashing import blake3_json
+from .records import register_record
 
 if TYPE_CHECKING:
     from .driver import RunContext
@@ -604,3 +605,207 @@ def case_mesh(run: RunContext, case: Any, **mesh_options: Any) -> Artifact:
         charges=charges if has_charges else None,
         screening=case.screened,
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# Analysis stages: mesh statistics (poisson_mesh_stats) and the error of a solution against a
+# verification case (poisson_diff). They read stage outputs and never feed back into a solve,
+# so `evaluate(saved, ...)` can run them long after the sweep (poisson_runner.analysis).
+# ---------------------------------------------------------------------------------------------
+
+
+def make_mesh_stats_stage(build_dir: Path | str | None = None) -> Stage:
+    """`poisson_mesh_stats`: output `out` (.h5, per-tet mean ratio); the summary is in its info."""
+    return Stage.from_cli(
+        name="mesh_stats",
+        binary="poisson_mesh_stats",
+        input_flags={"mesh": "--mesh"},
+        output_flags={"out": "--out"},
+        output_specs={"out": ".h5"},
+        info_flag="--info-out",
+        build_dir=build_dir,
+        version="mesh_stats_v1",
+    )
+
+
+def make_diff_stage(build_dir: Path | str | None = None) -> Stage:
+    """`poisson_diff`: inputs `mesh`, `solution` (a NodalField); output `out` (.h5, per-tet and per-node errors).
+
+    The norms (`l2_error`, `energy_error`, ...) are in its info.
+    """
+    return Stage.from_cli(
+        name="diff_solution",
+        binary="poisson_diff",
+        input_flags={"mesh": "--mesh", "solution": "--solution"},
+        config_flag="--config",
+        output_flags={"out": "--out"},
+        output_specs={"out": ".h5"},
+        info_flag="--info-out",
+        build_dir=build_dir,
+        version="diff_solution_v1",
+    )
+
+
+def mesh_stats(run: RunContext, mesh: Artifact | str | os.PathLike[str], **options: Any) -> Artifact:
+    """Shape and size statistics of `mesh` (`poisson_mesh_stats`).
+
+    The returned Artifact's `info` holds `n_nodes`, `n_elements`, `mean_ratio_min`,
+    `mean_ratio_p05`, `mean_ratio_median`, `mean_ratio_mean`, `volume_min`, `volume_max`,
+    `volume_total`, `h_min`, `h_max`; the file (`MeshQuality`) holds the per-tet mean ratio,
+    volume and diameter, from which every summary can be recomputed.
+    """
+    stage = run.get_stage("mesh_stats", make_mesh_stats_stage)
+    result = run.run_stage(stage, inputs={"mesh": mesh}, **options)
+    assert isinstance(result, Artifact)
+    return result
+
+
+DIFF_DEFAULT_QUADRATURE_DEGREE = 4
+"""`ErrorEvaluator::Settings::quadrature_degree`'s default (poisson_diff without the key)."""
+
+
+def diff_solution(
+    run: RunContext,
+    mesh: Artifact | str | os.PathLike[str],
+    solution: Artifact | str | os.PathLike[str],
+    case: Any,
+    *,
+    exclusion_radius: float | None = None,
+    quadrature_degree: int | None = None,
+    check_mesh: bool = True,
+    **options: Any,
+) -> Artifact:
+    """The error of a nodal `solution` on `mesh` against the exact solution of `case` (`poisson_diff`).
+
+    `exclusion_radius` (nm, >= 0) leaves out every tet that intersects the closed ball of that
+    radius around a charge, like AMR's `exclude_radius` rule; `None` uses the case's default.
+    `quadrature_degree` defaults to 4 (`None` and 4 give the same request key, so the cache
+    entry is shared). With `check_mesh` (default) a mesh that is not the
+    case's mesh is an error. The returned Artifact's `info` holds `l2_error`, `h1_error`,
+    `energy_error`, their exact norms, `max_error`, `measured_volume`, `excluded_elements`, ...
+    """
+    settings: dict[str, Any] = {"case": case.spec()}
+    if exclusion_radius is not None:
+        r = float(exclusion_radius)
+        if not (r >= 0 and r < float("inf")):
+            raise ValueError(f"exclusion_radius must be finite and >= 0, got {exclusion_radius!r}")
+        settings["exclusion_radius"] = r
+    if quadrature_degree is not None:
+        if isinstance(quadrature_degree, bool) or not isinstance(quadrature_degree, int) or not 0 <= quadrature_degree <= 20:
+            raise ValueError(f"quadrature_degree must be an int in [0, 20], got {quadrature_degree!r}")
+        if quadrature_degree != DIFF_DEFAULT_QUADRATURE_DEGREE:   # the default is left out of the request key
+            settings["quadrature_degree"] = quadrature_degree
+    if not check_mesh:
+        settings["check_mesh"] = False
+    stage = run.get_stage("diff_solution", make_diff_stage)
+    result = run.run_stage(stage, inputs={"mesh": mesh, "solution": solution}, settings=settings, **options)
+    assert isinstance(result, Artifact)
+    return result
+
+
+# ---------------------------------------------------------------------------------------------
+# The AMR loop: solve -> (stop after the last solve) -> adapt, recorded cycle by cycle.
+# ---------------------------------------------------------------------------------------------
+
+
+@register_record("amr_cycle")
+@dataclass(frozen=True)
+class AmrCycle:
+    """One cycle of `amr_loop`: the mesh, the solution computed on it, and what adapting it gave.
+
+    `eta`, `marked`, `parents`, `adapt_status` and `adapt_info` are `None` / `{}` for a cycle
+    that was not adapted (the last one). `parents` maps the next cycle's mesh back to this one.
+    `adapt_status` is `None` in a dry run (its outputs are placeholders).
+    """
+
+    cycle: int
+    mesh: Artifact
+    solution: Artifact
+    adapt_status: str | None = None
+    eta: Artifact | None = None
+    marked: Artifact | None = None
+    parents: Artifact | None = None
+    solve_info: dict[str, Any] = field(default_factory=dict)
+    adapt_info: dict[str, Any] = field(default_factory=dict)
+
+
+def _solve_outputs(result: Any, *, dry_run: bool = False) -> tuple[Artifact, dict[str, Any]]:
+    """The nodal solution of a `solve(run, mesh)` result and the info of the solve itself."""
+    if isinstance(result, Artifact):
+        return result, {} if dry_run else dict(result.info or {})
+    if isinstance(result, Mapping):
+        solution = result.get("solution", result.get("field"))
+        if not isinstance(solution, Artifact):
+            raise TypeError("solve(run, mesh) must return an Artifact or a dict with a 'solution' or 'field' Artifact")
+        if dry_run:
+            return solution, {}
+        solver = result.get("solver_result")
+        info = solver.info if isinstance(solver, Artifact) else solution.info
+        return solution, dict(info or {})
+    raise TypeError(f"solve(run, mesh) returned {type(result).__name__}; expected an Artifact or a dict")
+
+
+ADAPT_STATUSES = frozenset({"adapted", "converged", "limit_reached", "unchanged"})
+"""The statuses `poisson_adapt` reports (`AdaptationStatus`); `amr_loop` rejects anything else."""
+
+
+def amr_loop(
+    run: RunContext,
+    mesh: Artifact | str | os.PathLike[str],
+    solve: Callable[[RunContext, Any], Any],
+    *,
+    adapt_config: Mapping[str, Any],
+    max_cycles: int,
+    initial_state: Artifact | str | os.PathLike[str] | None = None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Solve, then adapt, for at most `max_cycles` solves (PoissonDriver's cycle order).
+
+    `solve(run, mesh)` returns the nodal solution: an `Artifact`, or a dict with a `"solution"`
+    or `"field"` Artifact (so `poisson_test_solver.stages.solve_mesh` plugs in as is) and
+    optionally `"solver_result"` (its info becomes `solve_info`). `options` go to every
+    `adapt_mesh` call. Safe for dry runs and SLURM sharding: call `compare(...)` before the
+    loop; the loop only stops early on a non-`adapted` status when `not run.dry_run`.
+
+    Returns `{"mesh", "solution", "cycles", "status", "state"}`: the last mesh and the solution
+    on it, one `AmrCycle` per solve, the stop status (the last adapt status, `"max_cycles"` if
+    every cycle adapted, `"dry_run"` in a dry run) and the last adapter state. Outside a dry
+    run, an adapt status that is missing or not one of `ADAPT_STATUSES` raises `RuntimeError`.
+    """
+    if isinstance(max_cycles, bool) or not isinstance(max_cycles, int) or max_cycles < 1:
+        raise ValueError(f"max_cycles must be a positive int, got {max_cycles!r}")
+    cycles: list[AmrCycle] = []
+    state = initial_state
+    status = "dry_run" if run.dry_run else "max_cycles"
+    solution: Artifact | None = None
+    for cycle in range(max_cycles):
+        solution, solve_info = _solve_outputs(solve(run, mesh), dry_run=run.dry_run)
+        mesh_art = mesh if isinstance(mesh, Artifact) else run.raw_file(mesh, name="mesh")
+        if cycle + 1 == max_cycles:
+            cycles.append(AmrCycle(cycle=cycle, mesh=mesh_art, solution=solution, solve_info=solve_info))
+            break
+        adapted = adapt_mesh(run, mesh_art, solution, config=adapt_config, state=state, **options)
+        adapt_info = {} if run.dry_run else dict(adapted["mesh"].info or {})
+        cycle_status = None if run.dry_run else adapt_info.get("status")
+        if not run.dry_run and cycle_status not in ADAPT_STATUSES:
+            raise RuntimeError(f"amr_loop: cycle {cycle}: adapt_mesh reported status {cycle_status!r}; "
+                               f"expected one of {sorted(ADAPT_STATUSES)}")
+        cycles.append(
+            AmrCycle(
+                cycle=cycle,
+                mesh=mesh_art,
+                solution=solution,
+                adapt_status=cycle_status,
+                eta=adapted["eta"],
+                marked=adapted["marked"],
+                parents=adapted["parents"],
+                solve_info=solve_info,
+                adapt_info=adapt_info,
+            )
+        )
+        mesh, state = adapted["mesh"], adapted["state"]
+        if not run.dry_run and cycle_status != "adapted":
+            status = cycle_status
+            break
+    assert solution is not None
+    return {"mesh": cycles[-1].mesh, "solution": solution, "cycles": cycles, "status": status, "state": state}

@@ -241,18 +241,20 @@ struct SolverResult {
 ## Shared utilities & tooling
 
 - **Common primitives (`include/common/`):** Physical/math constants (`constants.h`),
-  quadrature rules on tetrahedra and triangles up to degree 20 (`quadrature.h`), and a
-  coordinate-to-tetrahedron spatial lookup index over `MeshProperties` (`mesh_locator.h`).
+  quadrature rules on tetrahedra and triangles up to degree 20 (`quadrature.h`), a
+  coordinate-to-tetrahedron spatial lookup index over `MeshProperties` (`mesh_locator.h`), and
+  mesh shape/size statistics (`mesh_quality.h`).
   Details: [src/common/architecture.md](src/common/architecture.md).
 - **Verification (`include/verification/`):** Test cases with known exact solutions (geometry,
-  materials, BCs, charges, and analytical formula) plus a CLI to generate input files.
+  materials, BCs, charges, and analytical formula), a CLI to generate input files, and an
+  error evaluator measuring a computed field against a case.
   Details: [src/verification/architecture.md](src/verification/architecture.md).
 - **Driver (`include/poisson_driver.h`):** Placeholder header sketching the top-level solve
   loop, to be implemented once the remaining stage contracts are defined.
 - **Stage CLIs & HDF5 I/O:** Thin per-stage executables under `cli/` and HDF5/JSON
   serialization under `src/io/`. Details: [cli/architecture.md](cli/architecture.md).
 - **Experiment runner & cache:** Python orchestration, BLAKE3 caching, `compare(...)` sweeps,
-  and saved-run evaluation. Details: [python/poisson_runner/architecture.md](python/poisson_runner/architecture.md).
+  saved-run evaluation, and analysis of saved runs (tables, checks, review digests, charts). Details: [python/poisson_runner/architecture.md](python/poisson_runner/architecture.md).
 - **Python test solver:** `scikit-fem`/`scipy`/`pyamg` stand-in for `Assembly` and `Solver`,
   used for closed-loop AMR testing. Details: [python/poisson_test_solver/architecture.md](python/poisson_test_solver/architecture.md).
 - **Cluster scripts:** Slurm build and submission helpers for DelftBlue. Details:

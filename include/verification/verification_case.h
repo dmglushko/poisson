@@ -80,4 +80,6 @@ private:
 //   condition the case has there (exactly on flat faces; on spheres see
 //   src/verification/architecture.md), every boundary triangle an outer face, and every
 //   outer face with a condition.
+// Throws std::invalid_argument if a tet or boundary triangle names a node, material or
+// boundary condition out of range (a malformed mesh, not a mismatch).
 std::vector<std::string> mesh_mismatches(const MeshProperties& mesh, const VerificationCase& c);

@@ -1,11 +1,14 @@
 #include "assembled_problem.h"
 #include "blake3/blake3_hash.h"
+#include "cli/common/stage_cli.h"
 #include "free_charges.h"
 #include "importer/importer.h"
 #include "io/amr_io.h"
 #include "io/assembled_problem_io.h"
+#include "io/error_evaluation_io.h"
 #include "io/free_charges_io.h"
 #include "io/mesh_io.h"
+#include "io/mesh_stats_io.h"
 #include "io/solver_result_io.h"
 #include "mesh_properties.h"
 #include "solver_result.h"
@@ -13,6 +16,8 @@
 #include <hdf5.h>
 
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -414,6 +419,217 @@ void test_malformed_h5_rejected(const fs::path& dir) {
     }
 }
 
+// Overwrites dataset `name` of an existing file with `values` (same size and type), to make
+// files that a writer would refuse.
+template <typename T>
+void overwrite_dataset(const fs::path& file, const char* name, const std::vector<T>& values, hid_t mem_type) {
+    const hid_t h5 = H5Fopen(file.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    const hid_t dset = H5Dopen2(h5, name, H5P_DEFAULT);
+    H5Dwrite(dset, mem_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data());
+    H5Dclose(dset);
+    H5Fclose(h5);
+}
+
+MeshQualityResult sample_quality() {
+    MeshQualityResult quality;
+    quality.mean_ratio = {1.0, 0.75595, 0.012, 0.5};
+    quality.volume = {0.25, 2.0, 0.5, 0.75};
+    quality.diameter = {0.375, 1.75, 1.0, 1.5};
+    quality.info = {0.25, {"note"}, 5, 4, 0.012, 0.125, 0.5, 0.625, 0.25, 2.0, 3.5, 0.375, 1.75};
+    return quality;
+}
+
+ErrorEvaluationResult sample_errors() {
+    ErrorEvaluationResult errors;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    errors.exclusion_radius = 0.5;
+    errors.element_l2_squared = {1e-6, 0.0, 2.5e-7};
+    errors.element_h1_squared = {1e-3, 0.0, 4e-4};
+    errors.element_energy_squared = {3.9e-3, 0.0, 1.6e-3};
+    errors.element_l2_exact_squared = {0.25, 0.0, 0.5};
+    errors.element_h1_exact_squared = {1.0, 0.0, 2.0};
+    errors.element_energy_exact_squared = {3.9, 0.0, 7.8};
+    errors.element_measured_volume = {0.125, 0.0, 0.0625};
+    errors.element_kind = {ErrorEvaluationResult::Measured, ErrorEvaluationResult::Excluded, ErrorEvaluationResult::Measured};
+    errors.node_error = {1e-4, nan, -2e-5, nan, 0.0};
+    errors.info.l2_error = 0.0078125;
+    errors.info.energy_error = 0.046875;
+    errors.info.energy_exact = 2.5;
+    errors.info.excluded_elements = 1;
+    errors.info.skipped_points = 2;
+    errors.info.warnings = {"boundary_error_bound = 1e-9 V"};
+    return errors;
+}
+
+void test_analysis_outputs(const fs::path& dir) {
+    // MeshQualityResult: /mean_ratio, /volume, /diameter round-trip bit for bit, deterministically.
+    const MeshQualityResult quality = sample_quality();
+    const fs::path qa = dir / "quality_a.h5", qb = dir / "quality_b.h5";
+    poisson::io::write_mesh_quality(qa, quality);
+    poisson::io::write_mesh_quality(qb, quality);
+    CHECK(poisson::blake3_file_hex(qa) == poisson::blake3_file_hex(qb));
+    const poisson::io::MeshQualityFields q = poisson::io::read_mesh_quality(qa);
+    CHECK(q.mean_ratio == quality.mean_ratio && q.volume == quality.volume && q.diameter == quality.diameter);
+    CHECK_THROWS(poisson::io::read_error_fields(qa), "expected schema 'ErrorFields'");
+    poisson::io::write_info_json(dir / "quality.json", quality.info);
+    const std::string qjson = read_bytes(dir / "quality.json");
+    for (const char* key : {"\"type\": \"MeshQualityResult::Info\"", "\"n_nodes\": 5", "\"n_elements\": 4",
+                            "\"mean_ratio_min\": 0.012", "\"mean_ratio_p05\": 0.125", "\"mean_ratio_median\": 0.5",
+                            "\"mean_ratio_mean\": 0.625", "\"volume_min\": 0.25", "\"volume_max\": 2",
+                            "\"volume_total\": 3.5", "\"h_min\": 0.375", "\"h_max\": 1.75", "\"warnings\": [\"note\"]"})
+        CHECK(qjson.find(key) != std::string::npos);
+
+    // ErrorEvaluationResult: every output round-trips, NaN node errors included.
+    const ErrorEvaluationResult errors = sample_errors();
+    const fs::path ea = dir / "errors_a.h5", eb = dir / "errors_b.h5";
+    poisson::io::write_error_fields(ea, errors);
+    poisson::io::write_error_fields(eb, errors);
+    CHECK(poisson::blake3_file_hex(ea) == poisson::blake3_file_hex(eb));
+    const poisson::io::ErrorFields fields = poisson::io::read_error_fields(ea);
+    CHECK(fields.exclusion_radius == 0.5);
+    CHECK(fields.element_l2_squared == errors.element_l2_squared);
+    CHECK(fields.element_h1_squared == errors.element_h1_squared);
+    CHECK(fields.element_energy_squared == errors.element_energy_squared);
+    CHECK(fields.element_l2_exact_squared == errors.element_l2_exact_squared);
+    CHECK(fields.element_h1_exact_squared == errors.element_h1_exact_squared);
+    CHECK(fields.element_energy_exact_squared == errors.element_energy_exact_squared);
+    CHECK(fields.element_measured_volume == errors.element_measured_volume);
+    CHECK(fields.element_kind == errors.element_kind);
+    CHECK(fields.node_error.size() == 5 && fields.node_error[0] == 1e-4 && std::isnan(fields.node_error[1]) &&
+          std::isnan(fields.node_error[3]) && fields.node_error[2] == -2e-5);
+    CHECK_THROWS(poisson::io::read_mesh_quality(ea), "expected schema 'MeshQuality'");
+    ErrorEvaluationResult inconsistent = errors;
+    inconsistent.element_energy_squared.pop_back();
+    CHECK_THROWS(poisson::io::write_error_fields(dir / "bad_errors.h5", inconsistent), "inconsistent sizes");
+    poisson::io::write_info_json(dir / "errors.json", errors.exclusion_radius, errors.info);
+    const std::string ejson = read_bytes(dir / "errors.json");
+    for (const char* key : {"\"type\": \"ErrorEvaluationResult::Info\"", "\"l2_error\": 0.0078125", "\"energy_error\": 0.046875",
+                            "\"energy_exact\": 2.5", "\"excluded_elements\": 1", "\"skipped_points\": 2",
+                            "\"metal_elements\": 0", "\"h1_exact\": 0", "\"exclusion_radius\": 0.5"})
+        CHECK(ejson.find(key) != std::string::npos);
+}
+
+void test_analysis_values_validated(const fs::path& dir) {
+    const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+
+    // Writers refuse values outside the scientific ranges of the formats.
+    {
+        auto bad = sample_quality();
+        bad.mean_ratio[1] = 1.5;
+        CHECK_THROWS(poisson::io::write_mesh_quality(dir / "w_q1.h5", bad), "mean_ratio of tet 1 must be in (0, 1]");
+        bad = sample_quality();
+        bad.mean_ratio[0] = 0;
+        CHECK_THROWS(poisson::io::write_mesh_quality(dir / "w_q2.h5", bad), "mean_ratio of tet 0");
+        bad = sample_quality();
+        bad.volume[2] = -1;
+        CHECK_THROWS(poisson::io::write_mesh_quality(dir / "w_q3.h5", bad), "volume of tet 2 must be finite and positive");
+        bad = sample_quality();
+        bad.diameter[3] = inf;
+        CHECK_THROWS(poisson::io::write_mesh_quality(dir / "w_q4.h5", bad), "diameter of tet 3");
+        bad = sample_quality();
+        bad.diameter.pop_back();
+        CHECK_THROWS(poisson::io::write_mesh_quality(dir / "w_q5.h5", bad), "inconsistent sizes");
+
+        auto e = sample_errors();
+        e.element_h1_squared[0] = -1e-3;
+        CHECK_THROWS(poisson::io::write_error_fields(dir / "w_e1.h5", e), "element_h1_squared of tet 0 must be finite and >= 0");
+        e = sample_errors();
+        e.element_measured_volume[2] = nan;
+        CHECK_THROWS(poisson::io::write_error_fields(dir / "w_e2.h5", e), "element_measured_volume of tet 2");
+        e = sample_errors();
+        e.element_kind[1] = 3;
+        CHECK_THROWS(poisson::io::write_error_fields(dir / "w_e3.h5", e), "element_kind of tet 1 is 3");
+        e = sample_errors();
+        e.element_l2_squared[1] = 1e-9;   // tet 1 is excluded
+        CHECK_THROWS(poisson::io::write_error_fields(dir / "w_e4.h5", e), "must be 0 (the tet is not measured)");
+        e = sample_errors();
+        e.node_error[4] = -inf;
+        CHECK_THROWS(poisson::io::write_error_fields(dir / "w_e5.h5", e), "node_error of node 4 is infinite");
+        e = sample_errors();
+        e.exclusion_radius = -0.5;
+        CHECK_THROWS(poisson::io::write_error_fields(dir / "w_e6.h5", e), "exclusion_radius must be finite and >= 0");
+    }
+
+    // Readers reject files whose values were changed behind the writer's back.
+    const auto quality_with = [&](const char* name, const char* dataset, std::vector<double> values) {
+        const fs::path file = dir / name;
+        poisson::io::write_mesh_quality(file, sample_quality());
+        overwrite_dataset(file, dataset, values, H5T_NATIVE_DOUBLE);
+        return file;
+    };
+    CHECK_THROWS(poisson::io::read_mesh_quality(quality_with("r_q1.h5", "mean_ratio", {1, 0.5, nan, 0.5})), "mean_ratio of tet 2");
+    CHECK_THROWS(poisson::io::read_mesh_quality(quality_with("r_q2.h5", "mean_ratio", {1, 0.5, 1.0000001, 0.5})),
+                 "mean_ratio of tet 2");
+    CHECK_THROWS(poisson::io::read_mesh_quality(quality_with("r_q3.h5", "volume", {1, 0, 1, 1})), "volume of tet 1");
+    CHECK_THROWS(poisson::io::read_mesh_quality(quality_with("r_q4.h5", "diameter", {1, 1, 1, -inf})), "diameter of tet 3");
+
+    const auto errors_with = [&](const char* name, const char* dataset, std::vector<double> values) {
+        const fs::path file = dir / name;
+        poisson::io::write_error_fields(file, sample_errors());
+        overwrite_dataset(file, dataset, values, H5T_NATIVE_DOUBLE);
+        return file;
+    };
+    CHECK_THROWS(poisson::io::read_error_fields(errors_with("r_e1.h5", "element_energy_squared", {1, 0, inf})),
+                 "element_energy_squared of tet 2");
+    CHECK_THROWS(poisson::io::read_error_fields(errors_with("r_e2.h5", "element_l2_exact_squared", {-1, 0, 1})),
+                 "element_l2_exact_squared of tet 0");
+    CHECK_THROWS(poisson::io::read_error_fields(errors_with("r_e3.h5", "element_measured_volume", {0.1, 0.2, 0.3})),
+                 "must be 0 (the tet is not measured)");
+    CHECK_THROWS(poisson::io::read_error_fields(errors_with("r_e4.h5", "node_error", {0, nan, inf, nan, 0})),
+                 "node_error of node 2 is infinite");
+    {
+        const fs::path file = dir / "r_e5.h5";
+        poisson::io::write_error_fields(file, sample_errors());
+        overwrite_dataset<uint8_t>(file, "element_kind", {0, 7, 0}, H5T_NATIVE_UINT8);
+        CHECK_THROWS(poisson::io::read_error_fields(file), "element_kind of tet 1 is 7");
+    }
+    {
+        // A missing per-tet dataset (a file of the old layout) is rejected.
+        const fs::path file = dir / "r_e6.h5";
+        poisson::io::write_error_fields(file, sample_errors());
+        const hid_t h5 = H5Fopen(file.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+        H5Ldelete(h5, "element_kind", H5P_DEFAULT);
+        H5Fclose(h5);
+        CHECK_THROWS(poisson::io::read_error_fields(file), "missing dataset 'element_kind'");
+    }
+    {
+        // A non-finite exclusion radius attribute.
+        const fs::path file = dir / "r_e7.h5";
+        poisson::io::write_error_fields(file, sample_errors());
+        const hid_t h5 = H5Fopen(file.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+        const hid_t attr = H5Aopen(h5, "exclusion_radius", H5P_DEFAULT);
+        H5Awrite(attr, H5T_NATIVE_DOUBLE, &nan);
+        H5Aclose(attr);
+        H5Fclose(h5);
+        CHECK_THROWS(poisson::io::read_error_fields(file), "exclusion_radius must be finite and >= 0");
+    }
+}
+
+void test_staged_outputs_publish_failure(const fs::path& dir) {
+    // StagedOutputs publishes file by file: each rename is atomic, the set is not. When a later
+    // rename fails (here the second target became a directory after the up-front checks), the
+    // earlier output is already in place, the error propagates (the CLI exits non-zero, so the
+    // runner discards its whole staging directory), and the unpublished temp file is removed.
+    const fs::path a = dir / "publish_a.txt", b = dir / "publish_b.txt";
+    {
+        poisson::cli::StagedOutputs staged;
+        staged.add(a, "a", [](const fs::path& p) { std::ofstream(p) << "a"; });
+        staged.add(b, "b", [](const fs::path& p) { std::ofstream(p) << "b"; });
+        fs::create_directories(b / "occupied");
+        bool threw = false;
+        try {
+            staged.publish();
+        } catch (const fs::filesystem_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    CHECK(read_bytes(a) == "a");
+    CHECK(fs::is_directory(b));
+    for (const auto& entry : fs::directory_iterator(dir))
+        CHECK(entry.path().filename().string().find(".publish_b.txt.b.") != 0);   // the staged b is gone
+}
+
 }   // namespace
 
 int main() {
@@ -426,6 +642,9 @@ int main() {
         test_mesh_roundtrip_and_determinism(dir);
         test_other_data_classes(dir);
         test_info_json(dir);
+        test_analysis_outputs(dir);
+        test_analysis_values_validated(dir);
+        test_staged_outputs_publish_failure(dir);
         test_malformed_h5_rejected(dir);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: unexpected exception: " << error.what() << "\n";

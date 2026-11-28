@@ -13,8 +13,9 @@
 | `records.py` | Tagged JSON encoding of branch outputs and choice values; explicit `register_record` registry |
 | `bundle.py` | Saved-run artifact bundling (`<dir>/objects/<content_id><ext>` via hard links or verified copies) and status checks |
 | `results.py` | `load_run` / `SavedRun` (`select`, `one`, `match`) and `evaluate` for post-hoc evaluation |
-| `stages.py` | `Stage` / `Stage.from_cli`, code hashing (binary + non-OS shared libraries), project stage factories and helpers (`import_mesh`, `import_free_charges`, `adapt_mesh`, and the verification stages `case_inputs`, `gmsh_mesh`, `case_mesh`) |
+| `stages.py` | `Stage` / `Stage.from_cli`, code hashing (binary + non-OS shared libraries), project stage factories and helpers (`import_mesh`, `import_free_charges`, `adapt_mesh`, the verification stages `case_inputs`, `gmsh_mesh`, `case_mesh`, the analysis stages `diff_solution`, `mesh_stats`), and the AMR loop (`amr_loop`, the `AmrCycle` record) |
 | `python_stages.py` | `@python_stage`: a cached stage running a plain Python function in its own process, `load_value` |
+| `analysis/` | Analysis of saved runs, separate from running them: `tables.py` (`evaluate_cycles`, `cycle_table`, `branch_table`, derived metrics, `fit_convergence_rate`), `checks.py` (`CheckResult`, Tier A `check_invariants`, `diff_runs`, Tier B primitives), `digest.py` (`format_review_digest`), `charts.py` (`build_chart_page`); standard library only |
 | `cases.py` | `Case(name, params)`: a verification case as a name and its parameters (a registered record), and `dirichlet` / `neumann` / `robin` helpers |
 | `cache.py` | Two-layer content-addressed cache, locking, leases, eviction, dry-run placeholder types |
 | `executor.py` | `Executor` backends and per-process OS metrics |
@@ -34,6 +35,23 @@ result's `mesh` and `state` (the status is `result["mesh"].info["status"]`).
 
 `import_mesh(..., screening=True)` passes `--screening on|off` to the importer.
 
+`amr_loop(run, mesh, solve, adapt_config=..., max_cycles=..., initial_state=None, **adapt_options)`
+is the shared solve-then-adapt loop (PoissonDriver's cycle order, the recipe in
+[python/poisson_test_solver/architecture.md](../poisson_test_solver/architecture.md)):
+solve, stop after the `max_cycles`-th solve, otherwise `adapt_mesh`, and stop early on a
+status other than `adapted` only when `not run.dry_run`, so dry runs, DAG planning and SLURM
+sharding see the full loop. Outside a dry run, a missing or unknown adapt status raises
+`RuntimeError` (accepted statuses: `adapted`, `converged`, `limit_reached`, `unchanged`).
+`solve(run, mesh)` returns an `Artifact` or a dict with `"solution"` or `"field"` (and
+optionally `"solver_result"`, whose info becomes `solve_info`), so
+`poisson_test_solver.stages.solve_mesh` plugs in as is. It returns
+`{"mesh", "solution", "cycles", "status", "state"}`: the last mesh and the solution on it,
+one `AmrCycle` per solve, the stop status (`max_cycles` if every cycle adapted, `dry_run` in
+a dry run), and the last adapter state. `AmrCycle` (`@register_record("amr_cycle")`) holds
+`cycle`, `mesh`, `solution`, `adapt_status`, `eta`, `marked`, `parents` (next mesh -> this
+one), `solve_info`, `adapt_info`; the adapt fields are `None` / `{}` on a cycle that was not
+adapted. Return the loop's dict from the pipeline and `analysis.cycle_table` reads it.
+
 ### Verification stages
 
 The verification cases live in C++ ([src/verification/architecture.md](../../src/verification/architecture.md));
@@ -52,8 +70,127 @@ parameter into the request key. Equality and hashing use the normalised spec (`1
 and `gmsh_mesh` are module functions taking `run`. `gmsh_mesh` only accepts self-contained
 `.geo` scripts (no `Include`, `Merge`, ...), since the cache hashes the script's own text.
 An experiment returns `{"mesh", "case"}` (the case is saved with its parameters and rebuilt
-as a `Case` on load). Comparing a solution with the case's exact solution waits for the
-`Solution` format ([issue #6](https://github.com/dmglushko/poisson/issues/6)).
+as a `Case` on load).
+
+| Helper | Stage | Result |
+|---|---|---|
+| `diff_solution(run, mesh, solution, case, exclusion_radius=None, quadrature_degree=None, check_mesh=True)` | `poisson_diff` (config `{"case", "exclusion_radius", "quadrature_degree", "check_mesh"}`) | `ErrorFields` `.h5`; norms in `info` (`l2_error`, `h1_error`, `energy_error`, the exact norms, `max_error`, `measured_volume`, `excluded_elements`, ...) |
+| `mesh_stats(run, mesh)` | `poisson_mesh_stats` | `MeshQuality` `.h5`; summary in `info` (`n_nodes`, `n_elements`, `mean_ratio_min/p05/median/mean`, volumes, `h_min`, `h_max`) |
+
+Both are `RunContext` methods too. `diff_solution` reads a `NodalField` (a P1 solution);
+`exclusion_radius=None` uses the case's default, `quadrature_degree=4` and `None` share the
+same cache request key, and passing the AMR estimators' `point_source_exclusion_radius`
+measures the same region they ignore. Sampling at points and cross-mesh comparison wait for
+the `Solution` format ([issue #6](https://github.com/dmglushko/poisson/issues/6)).
+
+## Analysis of Saved Runs (`analysis/`)
+
+`poisson_runner.analysis` turns a saved run into tables, checks, a review digest and charts.
+It never runs the sweep: it consumes a `SavedRun`, and the only stages it calls are the
+cached analysis stages (`diff_solution`, `mesh_stats`) through `evaluate`, so re-running an
+analysis is all cache hits (seconds for a 72-branch sweep). It needs only the standard
+library; `Table.to_dataframe()` imports pandas lazily.
+
+- **`evaluate_cycles(saved, cycles=amr_cycles, case=None, exclusion_radius=None,
+  quadrature_degree=None, errors=True, stats=True, **run_options)`** runs `mesh_stats` and
+  (for branches with a case, default `branch["case"]`) `diff_solution` on every cycle of every
+  successful branch and returns the evaluation report. `exclusion_radius` is a number or a
+  function of the branch. Dry-run safe (it only reads `info`).
+- **`cycle_table(saved, evaluation=..., cycles=amr_cycles)`** gives a `Table` (`rows`, the
+  choice names `keys`, `meta`, `groups()`, `where()`, `write_csv()`, `to_dataframe()`) with
+  one row per successful branch and cycle: choices (renamed `choice_<name>` when a choice
+  collides with a fixed or metric column), `branch`, `cycle`, `branch_status`, `adapt_status`;
+  from the adapt info `eta_total`, `estimator_method`, `marked`, stage times,
+  `elements_before/after`; from `solve_info` `solve_time_s`, `solve_iterations`,
+  `solve_residual`; from the evaluation every `diff_solution` and `mesh_stats` number plus
+  `diff_status` / `stats_status` (`ok`, `disabled`, `not_applicable`, `missing_input`,
+  `failed`, `absent`). Branch keys and cycle indices are validated unique up front. The
+  extractor `cycles(branch)` gives a branch's cycles: `amr_cycles` reads `amr_loop`'s
+  `"cycles"`, `history_cycles` reads the older `{"cycle", "mesh", "field", "solve_info",
+  "adapt_info"}` history lists, and any function returning such mappings works. Columns
+  starting with `_` (artifacts, collected warnings, evaluation errors) stay out of CSV files.
+- **Derived metrics** (`add_derived_metrics`): `l2_rel`, `h1_rel`, `energy_rel` (error over the
+  exact norm on the same measured region) and `effectivity_energy = eta_total /
+  energy_error`, NaN for estimators outside `norm_estimators` (default `kelly`, `recovery`,
+  `residual`; `trajectory`'s total is not a norm) and when `energy_rel < min_relative_error`
+  (default `1e-10`: an exactly representable solution, where both numbers are rounding
+  noise). With the same exclusion radius in AMR and in `diff_solution`, $\eta$ and
+  $\|e\|_E$ cover the same tets.
+- **Fits:** `fit_convergence_rate(n_dofs, error, last_k=None)` fits $\log e = a + s \log N$
+  by least squares over the finite positive points (the last `last_k`) and reports the observed
+  slope $s$ against $N$ and `rate_h` $= -3 s$ against $N^{1/3} \sim h^{-1}$, plus `r2` and the
+  points used. Numbers only: whether a slope is good enough is the caller's threshold.
+- **`branch_table(cycles, last_k=3, dofs="n_nodes")`**: one row per branch with cycles,
+  status, initial/final sizes and errors, `<col>_slope` / `<col>_rate_h` / `<col>_fit_points` /
+  `<col>_fit_cycles` for `l2_error`, `h1_error`, `energy_error`, `eta_total`, effectivity
+  median/min/max/spread, final quality and its retention relative to cycle 0,
+  `boundary_error_bound`, and summed stage times.
+- **Checks** return `CheckResult(name, status, scope, message, details)` with status
+  `pass` / `warn` / `fail`, one per branch (scope `case=... estimator=...`):
+  - Tier A, `check_invariants(cycles, saved=..., evaluation=...)`: `branch_succeeded`,
+    `cycles_present` (successful branches that yielded no cycles fail), `evaluation_succeeded`,
+    `evaluation_complete` (every evaluated cycle has `ok`, `disabled`, or `not_applicable`),
+    `finite_values`, `solver_residual` (`<= residual_tolerance`, where reported),
+    `no_unexpected_warnings` (warn; stage warnings not matching `allowed_warnings`, substrings
+    or regexes, default `boundary_error_bound`), `mesh_growth` (an `adapted` cycle grows the
+    mesh) and `quality_retention` (final / cycle 0 `mean_ratio_p05` and `mean_ratio_min`, warn
+    and fail levels as arguments).
+  - Regression, `diff_runs(current, baseline)`: requires matching choice columns and an
+    unambiguous 1-to-1 branch match (`unmatched_status`, default `fail`); cycle 0 (explicit
+    `cycle == 0`) must agree tightly (same sizes, errors within `atol + cycle0_rtol * |b|`:
+    the initial mesh and first solve do not depend on AMR), the final cycle is summarised
+    (errors worse by more than `atol + final_rtol * |b|` fail, better warn, missing/non-finite
+    values against finite counterparts fail, different cycle count / status / size / quality
+    warn), and summed timings slower than `timing_ratio` warn. Deltas are in `details`.
+  - Tier B primitives with caller-chosen thresholds: `check_threshold(column, min=, max=,
+    cycle="final"|"all"|"first"|k, where=)` (rejects non-finite values),
+    `check_convergence_rate(column, min_rate_h=, max_rate_h=)`,
+    `check_effectivity_stability(max_spread=, min_value=, max_value=, min_samples=2)`
+    (reports `insufficient_status` when fewer than `min_samples` finite values exist),
+    `check_monotone(column)`. No per-case-family numbers live in the library; a study script
+    passes its own.
+- **`format_review_digest(branches, checks, title=, group_by=, notes=)`**: deterministic
+  Markdown (rows sorted by choices, fixed significant digits, escaped cells, no timestamps):
+  approximate boundary condition table (reported even when `boundary_error_bound` warnings are
+  allowlisted), summary table, observed slopes and effectivity per `group_by` value, the check
+  table (counts per check and its first issue) and the anomalies (every non-passing result,
+  fails first).
+- **`build_chart_page(table, y_options=, x_options=, filter_by=, color_by=, dash_by=,
+  references=)`**: one self-contained HTML page (inline CSS/JS/SVG, no CDN): one panel per x
+  option (default cycle and log nodes), a filter row (filter select, metric select, log/linear,
+  legend toggles), at most six colors in fixed order by first appearance and three dash
+  styles, gap-splitting line segments across missing or non-positive log points, bounded tick
+  loops, a nearest-point tooltip, optional reference slopes on log-log panels, and a table
+  view. Colors and surfaces use the host theme's variables (`--card`, `--foreground`,
+  `--border`, `--muted-foreground`, `--popover`, `--chart-1`..`--chart-6`) with a validated
+  standalone palette for light and dark mode. Labels are inserted with `textContent`, embedded
+  JSON escapes `<`, `>`, `&`, U+2028, and U+2029, and template substitution runs in one pass.
+- **`save_review(dir, cycles=, branches=, checks=, digest=, chart=)`** writes `cycles.csv`,
+  `branches.csv`, `checks.json` (strict JSON with non-finite floats normalized to strings),
+  `digest.md`, `chart.html`.
+
+### Workflow: experiment -> evaluate -> digest -> on-demand review
+
+1. **Experiment** (sweep script, possibly on DelftBlue): put the `compare(...)` calls first,
+   run `out = amr_loop(run, mesh, solve, adapt_config=..., max_cycles=...)`, return
+   `{**out, "case": case}`, and `report.save("results/<sweep>")`. Use the same
+   `point_source_exclusion_radius` you will measure with.
+2. **Evaluate** (analysis script, any time later; cached):
+   ```python
+   saved = load_run("results/<sweep>")
+   cycles = cycle_table(saved, evaluation=evaluate_cycles(saved, exclusion_radius=1.0))
+   branches = branch_table(cycles)
+   ```
+3. **Check and digest:** `checks = check_invariants(cycles, saved=saved)`, plus `diff_runs(cycles,
+   baseline_cycles)` against an earlier saved run of the same experiment and any Tier B checks
+   the study needs; `digest = format_review_digest(branches, checks, group_by="estimator")`;
+   `save_review("results/<sweep>_review", ...)`. The digest is short and deterministic, so it
+   can be diffed between runs, pasted into a PR, or handed to a reviewer (person or agent) as
+   the first thing to read.
+4. **On-demand review:** only when the digest shows a `fail`/`warn` or an odd rate does the
+   reviewer open `chart.html` (filter the case, switch metrics) or `cycles.csv`, and from a
+   row's `branch`/`cycle` go back to `saved.branches[...]` and the artifacts (`mesh`,
+   `solution`, `eta`, the `diff_solution` `.h5` with per-tet errors) for a closer look.
 
 ## Python Function Stages (`python_stages.py`)
 

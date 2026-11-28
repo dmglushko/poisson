@@ -14,6 +14,7 @@ Dependency rule: every pipeline stage (`importer`, `amr`, `assembly`, `solver`,
 | `include/common/constants.h` | Physical constants (`elementary_charge`, `vacuum_permittivity`, `electron_mass`, `speed_of_light`) and derived solver-unit factors (`e_over_eps0_nm`, `coulomb_constant_nm`, `e_over_me`) in `poisson::constants`. | AnalyticalMaker, Assembly, Ray Tracing |
 | `include/common/quadrature.h` | Strictly positive, strictly interior quadrature rules on tetrahedra and triangles up to degree 20 (weights summing to 1): fully symmetric Witherden–Vincent rules (via PyFR, BSD-3) for degrees 0–8, with collapsed Gauss–Legendre (Stroud conical product) fallback for degrees 9–20. | AMR estimators (the source terms), Assembly |
 | `include/common/mesh_locator.h` | Non-owning spatial index (`MeshLocator`) over `MeshProperties`: flat-array AABB BVH (`O(log N)` cold `locate`), BVH-free neighbour walks (`walk_to_point`, `walk_along_segment`, also as standalone free functions), warm `locate_near` (walk, then BVH fallback), exact closed-ball tet intersection (`query_sphere`), and tet-AABB box queries (`query_box`). See [MeshLocator](#meshlocator). | AMR point-source location, AnalyticalMaker (P3M), Ray Tracing |
+| `include/common/mesh_quality.h` | `mesh_quality(mesh)`: per-tet normalized mean ratio and a size/shape summary (`MeshQualityResult`). See [Mesh quality](#mesh-quality). | `poisson_mesh_stats`, analysis of AMR runs |
 
 ## MeshLocator
 
@@ -105,8 +106,38 @@ versus ~170 B/tet for the previous layout with per-tet barycentric gradients and
   superset of exact tet-box intersection), sorted; a node box inside `[lo, hi]` accepts its
   whole range, and leaf tets' boxes are recomputed exactly from their four vertices.
 
+## Mesh quality
+
+`MeshQualityResult mesh_quality(const MeshProperties&)` (`src/common/mesh_quality.cpp`, its
+own translation unit, so no stage binary links it unless it calls it) returns the per-tet
+outputs `mean_ratio`, `volume` (nm^3), and `diameter` ($h_K$, nm) plus an `Info`.
+
+- **Shape measure: the normalized mean ratio** (not the radius ratio
+  $3 r_\text{in} / r_\text{out}$), with $V_K$ the volume and $l_e$ the six edge lengths:
+  $$\eta_K = \frac{12\,(3 V_K)^{2/3}}{\sum_{e \in K} l_e^2} \in (0, 1],$$
+  1 for a regular tet, tending to 0 for every kind of degenerate tet (needle, wedge, sliver,
+  cap), and invariant under translation, rotation, reflection and uniform scaling. Each tet's
+  edge vectors are rescaled by its longest edge $h_K$ before evaluating the volume and squared
+  edge sum, so extreme finite coordinate scales ($10^{53}$ or $10^{-60}$) neither overflow nor
+  underflow, and the result is clamped to 1 against rounding. The Kuhn tets of a structured
+  cube have $\eta = 12 \cdot 2^{-2/3} / 10 \approx 0.756$.
+- **Sizes:** the diameter of a tet is its longest edge, $h_K = \max_{e \in K} l_e$; `h_min` and
+  `h_max` are the smallest and largest $h_K$ (not the shortest edge of the mesh).
+- **`Info`:** `time`, `warnings`, `n_nodes`, `n_elements`, `mean_ratio_min`, `mean_ratio_p05`,
+  `mean_ratio_median`, `mean_ratio_mean`, `volume_min`, `volume_max`, `volume_total`, `h_min`,
+  `h_max` (all size and shape summaries are derived from the three per-tet output arrays).
+  Percentiles interpolate linearly between order statistics (numpy's default): position
+  $q (n - 1)$ in the sorted values.
+- **Validation** (`std::invalid_argument`): a mesh without tets, a non-finite coordinate, a tet
+  node index out of range, a tet whose signed volume is not positive (inverted or flat), or a
+  non-finite aggregate volume. Neighbours, materials and boundary data are not read.
+
 ## Tests
 
+- `tests/test_mesh_quality.cpp`: mean ratio of a regular tet (also moved, rotated, and scaled
+  including extreme $10^{53}$ and $10^{-60}$ scales), the cube corner and Kuhn tets, an arbitrary
+  tet against the definition, a sliver; the summary of a structured cube; percentiles, mean and
+  diameters of a mixed mesh; validation.
 - `tests/test_constants.cpp`: checks `poisson::constants` identities and solver-unit magnitudes.
 - `tests/test_quadrature.cpp`: positivity, strict interiority, point counts, $S_4$/$S_3$ permutation symmetry (degrees 0–8), monomial exactness up to degree 20 on tets and triangles, and out-of-range degree validation.
 - `tests/test_locator.cpp`: cold and warm point location (interior, vertices, edges, faces,

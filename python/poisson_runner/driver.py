@@ -1350,6 +1350,33 @@ class RunContext:
         """See `stages.case_mesh`."""
         return _stages.case_mesh(self, case, **mesh_options)
 
+    def mesh_stats(self, mesh: Artifact | str | os.PathLike[str], **options: Any) -> Artifact:
+        """See `stages.mesh_stats`."""
+        return _stages.mesh_stats(self, mesh, **options)
+
+    def diff_solution(
+        self,
+        mesh: Artifact | str | os.PathLike[str],
+        solution: Artifact | str | os.PathLike[str],
+        case: Any,
+        *,
+        exclusion_radius: float | None = None,
+        quadrature_degree: int | None = None,
+        check_mesh: bool = True,
+        **options: Any,
+    ) -> Artifact:
+        """See `stages.diff_solution`."""
+        return _stages.diff_solution(
+            self,
+            mesh,
+            solution,
+            case,
+            exclusion_radius=exclusion_radius,
+            quadrature_degree=quadrature_degree,
+            check_mesh=check_mesh,
+            **options,
+        )
+
 
 def compare(
     name_or_options: str | Sequence[Any] | Mapping[str, Any] | Compare[Any],

@@ -192,3 +192,6 @@ def pipeline(run):
             break
     return {"mesh": mesh, "solution": sol["field"]}
 ```
+
+`poisson_runner.amr_loop(run, mesh, solve_mesh, adapt_config=..., max_cycles=...)` implements
+exactly this loop and also records every cycle (`AmrCycle`) for `poisson_runner.analysis`.

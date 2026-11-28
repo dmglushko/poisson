@@ -66,6 +66,7 @@ target_compile_options(poisson_blake3_static PRIVATE -Wall -Wextra -Wpedantic)
 add_library(poisson_common STATIC
     src/common/quadrature.cpp
     src/common/mesh_locator.cpp
+    src/common/mesh_quality.cpp
 )
 target_include_directories(poisson_common PUBLIC include)
 target_compile_options(poisson_common PRIVATE -Wall -Wextra -Wpedantic)
@@ -103,9 +104,11 @@ add_library(poisson_verification STATIC
     src/verification/layered_cases.cpp
     src/verification/image_cases.cpp
     src/verification/case_inputs.cpp
+    src/verification/solution_field.cpp
+    src/verification/error_evaluator.cpp
 )
 target_include_directories(poisson_verification PUBLIC include)
-target_link_libraries(poisson_verification PRIVATE Eigen3::Eigen)
+target_link_libraries(poisson_verification PUBLIC poisson_common PRIVATE Eigen3::Eigen)
 target_compile_options(poisson_verification PRIVATE -Wall -Wextra -Wpedantic)
 
 # ---------------------------------------------------------------- Core C++ umbrella library
@@ -124,6 +127,8 @@ add_library(poisson_io STATIC
     src/io/solver_result_io.cpp
     src/io/amr_io.cpp
     src/io/verification_io.cpp
+    src/io/mesh_stats_io.cpp
+    src/io/error_evaluation_io.cpp
 )
 target_include_directories(poisson_io PUBLIC include)
 target_include_directories(poisson_io PRIVATE ${HDF5_INCLUDE_DIRS})
@@ -148,6 +153,16 @@ target_include_directories(poisson_case PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(poisson_case PRIVATE poisson_verification poisson_io)
 target_compile_options(poisson_case PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(poisson_diff cli/verification/poisson_diff.cpp)
+target_include_directories(poisson_diff PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(poisson_diff PRIVATE poisson_verification poisson_io)   # poisson_common comes with poisson_verification
+target_compile_options(poisson_diff PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(poisson_mesh_stats cli/common/poisson_mesh_stats.cpp)
+target_include_directories(poisson_mesh_stats PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(poisson_mesh_stats PRIVATE poisson_common poisson_io)
+target_compile_options(poisson_mesh_stats PRIVATE -Wall -Wextra -Wpedantic)
+
 # ---------------------------------------------------------------- Tests
 enable_testing()
 
@@ -157,7 +172,7 @@ target_include_directories(test_importer PRIVATE ${HDF5_INCLUDE_DIRS})
 target_compile_options(test_importer PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME importer COMMAND test_importer)
 
-foreach(name constants quadrature locator marking estimators refiners adapter)
+foreach(name constants quadrature locator mesh_quality marking estimators refiners adapter)
     add_executable(test_${name} tests/test_${name}.cpp)
     target_link_libraries(test_${name} PRIVATE poisson)
     target_compile_options(test_${name} PRIVATE -Wall -Wextra -Wpedantic)
@@ -171,7 +186,7 @@ add_test(NAME verification COMMAND test_verification)
 
 add_executable(test_serialization tests/test_serialization.cpp)
 target_link_libraries(test_serialization PRIVATE poisson poisson_io poisson_blake3_static ${HDF5_LIBRARIES})
-target_include_directories(test_serialization PRIVATE ${HDF5_INCLUDE_DIRS})
+target_include_directories(test_serialization PRIVATE ${HDF5_INCLUDE_DIRS} "${CMAKE_CURRENT_SOURCE_DIR}")   # cli/common/stage_cli.h
 target_compile_options(test_serialization PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME serialization COMMAND test_serialization)
 
