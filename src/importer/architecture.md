@@ -50,8 +50,8 @@ public:
 
 | Input | Goes into |
 |---|---|
-| `.msh` / `.msh2` (Gmsh 2.2 ASCII) | `nodes`, `elements`, `boundary_elements`, `neighbours` |
-| surface names in the mesh file | `boundary_conditions`, see below |
+| `.msh` / `.msh2` (Gmsh 2.2 ASCII) | `nodes`, `elements`, `boundary_elements`, `tagged_faces`, `neighbours` |
+| surface names in the mesh file | `boundary_conditions` and the tags of `tagged_faces`, see below |
 | volume names in the mesh file | `materials`; a voltage in the name (`"silicon 5V"`, `"metal 1.5e-3V"`) gives `voltage` |
 | material `.yaml` | for the material with the same name: `eps_r` (`dielectric: epsilon_r`), `screening_length` (`dielectric: screening_length`, a number in nm or with a unit `nm`, `m`, `um`, `A`), and `is_metal` (`band_structure: model: metal`). One file may hold several materials, each a YAML document started by a `---` line |
 | material `.mat` (Nebula, HDF5) | the same from the properties `epsilon_r` and `conductor_type`; `screening_length` from a property of that name (assumed, not in Nebula's format) |
@@ -69,6 +69,23 @@ $\varepsilon_r \partial_n u + \alpha u = g$ of `MeshProperties`:
 | `"R<alpha>,<g>"`, e.g. `"R0.5,0.1"` | Robin, `alpha` [1/nm] and `value` = g [V/nm] |
 
 A negative `alpha` is an error; `alpha = 0` (the same as Neumann) is a warning.
+
+A surface name may instead, or as well, carry a ray-tracing tag, named after Nebula's special
+materials. Its triangles go into `tagged_faces`:
+
+| Word | `SurfaceTag` | Effect in ray tracing |
+|---|---|---|
+| `mirror` | `Mirror` | reflect specularly |
+| `terminator` | `Terminator` | stop tracking the electron |
+| `detector` | `Detector` | record the electron as detected |
+| `detector_lt50` | `DetectorLt50` | detect if its energy is below 50 eV |
+| `detector_ge50` | `DetectorGe50` | detect if its energy is 50 eV or more |
+
+A surface name is one or two words separated by spaces: at most one boundary condition and
+at most one tag, in either order (`"mirror"`, `"0V mirror"`, `"detector D0"`). A triangle of
+`"0V mirror"` goes into both `boundary_elements` and `tagged_faces`. The same result comes from
+listing the triangle under two surfaces, `"0V"` and `"mirror"`, since each list is checked on
+its own. Any other word is an error.
 
 `Settings::screened` (default `true`; `poisson_import --screening on|off`) is copied into
 `MeshProperties::screened`. Turning it off drops the screened term even where a material
@@ -88,7 +105,11 @@ has a screening length.
 - A material given twice, in one file or in two, is an error.
 - Every boundary triangle must be an outer face of one tetrahedron; a boundary triangle on an
   interior face shared by two tetrahedra is an error.
+- Every tagged face must be a face of one tetrahedron (outer) or two (interior, e.g. a
+  zero-thickness mirror or detector inside the mesh), and may be tagged only once. The node
+  order of the mesh file is kept; the tag applies from both sides.
+- A surface with no triangles is a warning.
 - Only triangles belonging to named surfaces in the `.msh` file are added to
-  `mesh.boundary_elements`. Unlabeled outer faces have no `BoundaryElement` entry (nothing is
-  left uninitialized) and are treated as natural homogeneous Neumann ($g = 0, \alpha = 0$) by
-  downstream stages.
+  `mesh.boundary_elements` (or `mesh.tagged_faces`). Unlabeled outer faces have no
+  `BoundaryElement` entry (nothing is left uninitialized) and are treated as natural
+  homogeneous Neumann ($g = 0, \alpha = 0$) by downstream stages.

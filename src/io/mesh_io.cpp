@@ -43,6 +43,20 @@ void write_mesh_properties(const fs::path& file, const MeshProperties& mesh) {
     }
 
     {
+        const H5Handle g = create_group(file, h5.id, "tagged_faces");
+        std::vector<std::array<uint32_t, 3>> nodes;
+        std::vector<uint8_t> tags;
+        nodes.reserve(mesh.tagged_faces.size());
+        tags.reserve(mesh.tagged_faces.size());
+        for (const auto& f : mesh.tagged_faces) {
+            nodes.push_back(f.node);
+            tags.push_back(static_cast<uint8_t>(f.tag));
+        }
+        write_dataset_2d(file, g.id, "node", nodes);
+        write_dataset_1d(file, g.id, "tag", tags);
+    }
+
+    {
         const H5Handle g = create_group(file, h5.id, "boundary_conditions");
         const std::size_t n = mesh.boundary_conditions.size();
         std::vector<uint8_t> types;
@@ -218,6 +232,22 @@ MeshProperties read_mesh_properties(const fs::path& file) {
                 fail(file, "boundary_elements/boundary_condition references out-of-range index " +
                                std::to_string(bcs[i]));
             mesh.boundary_elements[i] = {nodes[i], bcs[i]};
+        }
+    }
+
+    {
+        const H5Handle g = open_group(file, h5.id, "tagged_faces");
+        const auto nodes = read_dataset_2d<uint32_t, 3>(file, g.id, "node");
+        const auto tags = read_dataset_1d<uint8_t>(file, g.id, "tag");
+        if (nodes.size() != tags.size()) fail(file, "tagged_faces/node and tagged_faces/tag size mismatch");
+        mesh.tagged_faces.resize(nodes.size());
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            for (const uint32_t n_idx : nodes[i])
+                if (n_idx >= mesh.nodes.size())
+                    fail(file, "tagged_faces/node references out-of-range node index " + std::to_string(n_idx));
+            if (tags[i] > static_cast<uint8_t>(MeshProperties::SurfaceTag::DetectorGe50))
+                fail(file, "invalid SurfaceTag value " + std::to_string(tags[i]));
+            mesh.tagged_faces[i] = {nodes[i], static_cast<MeshProperties::SurfaceTag>(tags[i])};
         }
     }
 

@@ -44,6 +44,34 @@ double smallest_quality(const MeshProperties& mesh) {
     return q;
 }
 
+Vec3 vector_area(const MeshProperties& mesh, const Key& t) {
+    const auto& a = mesh.nodes[t[0]];
+    const auto& b = mesh.nodes[t[1]];
+    const auto& c = mesh.nodes[t[2]];
+    const Vec3 u{b[0] - a[0], b[1] - a[1], b[2] - a[2]}, v{c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    return {0.5 * (u[1] * v[2] - u[2] * v[1]), 0.5 * (u[2] * v[0] - u[0] * v[2]), 0.5 * (u[0] * v[1] - u[1] * v[0])};
+}
+
+// Ray-tracing surfaces on a mesh with no tagged faces yet: a mirror on every face in the
+// plane x = plane_x (interior), and a detector on the outer side z = 1.
+void add_tagged_faces(MeshProperties& mesh, double plane_x) {
+    std::set<Key> seen;
+    for (const auto& e : mesh.elements)
+        for (int f = 0; f < 4; ++f) {
+            Key k{};
+            for (int a = 0, b = 0; a < 4; ++a)
+                if (a != f) k[b++] = e.node[a];
+            bool in_plane = true, on_top = true;
+            for (uint32_t node : k) {
+                in_plane = in_plane && mesh.nodes[node][0] == plane_x;
+                on_top = on_top && mesh.nodes[node][2] == 1.0;
+            }
+            if ((in_plane || on_top) && seen.insert(sorted_key(k)).second)
+                mesh.tagged_faces.push_back(
+                    {k, in_plane ? MeshProperties::SurfaceTag::Mirror : MeshProperties::SurfaceTag::Detector});
+        }
+}
+
 // Everything a refined mesh must satisfy, relative to the mesh it came from.
 void check_refined(const MeshProperties& before, const RefinementResult& r, std::span<const uint32_t> marked) {
     const MeshProperties& mesh = r.mesh;
@@ -112,6 +140,27 @@ void check_refined(const MeshProperties& before, const RefinementResult& r, std:
     CHECK(on_faces);
     CHECK(outward);
     for (const auto& [bc, area] : bc_before) CHECK_NEAR(bc_after[bc], area, 1e-12);
+
+    // Tagged faces: faces of the mesh, listed once, and per tag the same vector area (the
+    // same surface, split, with the orientation of the input triangles).
+    std::map<MeshProperties::SurfaceTag, Vec3> tag_before, tag_after;
+    for (const auto& t : before.tagged_faces) {
+        const Vec3 a = vector_area(before, t.node);
+        for (int d = 0; d < 3; ++d) tag_before[t.tag][d] += a[d];
+    }
+    std::set<Key> tagged_seen;
+    bool tagged_on_faces = true, tagged_once = true;
+    for (const auto& t : mesh.tagged_faces) {
+        tagged_on_faces = tagged_on_faces && where.contains(sorted_key(t.node));
+        tagged_once = tagged_once && tagged_seen.insert(sorted_key(t.node)).second;
+        const Vec3 a = vector_area(mesh, t.node);
+        for (int d = 0; d < 3; ++d) tag_after[t.tag][d] += a[d];
+    }
+    CHECK(tagged_on_faces);
+    CHECK(tagged_once);
+    CHECK(tag_before.size() == tag_after.size());
+    for (const auto& [tag, area] : tag_before)
+        for (int d = 0; d < 3; ++d) CHECK_NEAR(tag_after[tag][d], area[d], 1e-12);
 
     // Neighbours: exact reciprocal IDs across every shared face.
     CHECK(mesh.neighbours.size() == mesh.elements.size());
@@ -199,15 +248,18 @@ void test_single_tet() {
     mesh.materials = {{"one", 1, 0, false, {}}};
     mesh.boundary_conditions = {{MeshProperties::BcType::Dirichlet, 0, {}}};
     mesh.boundary_elements = {{{0, 2, 1}, 0}, {{0, 1, 3}, 0}, {{0, 3, 2}, 0}, {{1, 2, 3}, 0}};
+    mesh.tagged_faces = {{{0, 1, 2}, MeshProperties::SurfaceTag::Mirror}};   // inward, unlike the boundary element
     const std::vector<uint32_t> marked{0};
     const RefinementResult leb = LongestEdgeBisection().refine(mesh, marked);
     CHECK(leb.mesh.elements.size() == 2);
     CHECK(leb.mesh.boundary_elements.size() == 6);
+    CHECK(leb.mesh.tagged_faces.size() == 2);
     check_refined(mesh, leb, marked);
     const RefinementResult rg = RedGreenRefinement().refine(mesh, marked);
     CHECK(rg.mesh.elements.size() == 8);
     CHECK(rg.mesh.nodes.size() == 10);
     CHECK(rg.mesh.boundary_elements.size() == 16);
+    CHECK(rg.mesh.tagged_faces.size() == 4);
     CHECK(rg.history.families.empty());
     check_refined(mesh, rg, marked);
     CHECK(rg.info.refiner == "red_green");
@@ -223,6 +275,7 @@ void cycles(const Refiner& refiner, int count, bool jitter) {
                                      Bc{MeshProperties::BcType::Neumann, 0, {}}},
                                     materials, 0.5);
     mesh.screened = false;   // the non-default value, so the "copied" check means something
+    add_tagged_faces(mesh, 1.0 / 3);
     mesh.charges = {{{0.3, 0.3, 0.3}, -1}};
     if (jitter) {
         // Move the interior nodes by up to 0.15 h, the same way every run: an irregular mesh.
@@ -291,6 +344,7 @@ void cycles(const Refiner& refiner, int count, bool jitter) {
 
 void test_red_green_history() {
     MeshProperties mesh = cube_mesh(2);
+    add_tagged_faces(mesh, 0.5);
     const RedGreenRefinement refiner;
     const std::vector<uint32_t> first{0};
     const RefinementResult r1 = refiner.refine(mesh, first);
@@ -343,6 +397,9 @@ void test_bad_input() {
     MeshProperties bad_bnode = mesh;
     bad_bnode.boundary_elements[0].node[0] = 99;
     CHECK_THROWS(std::invalid_argument, LongestEdgeBisection().refine(bad_bnode, one), "boundary element 0 has node 99");
+    MeshProperties bad_tnode = mesh;
+    bad_tnode.tagged_faces = {{{0, 1, 99}, MeshProperties::SurfaceTag::Mirror}};
+    CHECK_THROWS(std::invalid_argument, RedGreenRefinement().refine(bad_tnode, one), "tagged face 0 has node 99");
     CHECK_THROWS(std::runtime_error, RedGreenRefinement({.max_new_nodes = 3}).refine(mesh, one), "more than 3 new nodes");
     CHECK_THROWS(std::invalid_argument, LongestEdgeBisection({.max_new_nodes = 0}), "max_new_nodes must be positive");
     // A history given to longest-edge bisection is ignored, with a warning.

@@ -7,9 +7,9 @@
 #include <string>
 #include <vector>
 
-// The mesh and everything attached to it. Six vectors linked by index: an element stores
-// only node indices and a material index; coordinates, materials and boundary conditions
-// are looked up in the other vectors.
+// The mesh and everything attached to it. Vectors linked by index: an element stores only
+// node indices and a material index; coordinates, materials and boundary conditions are
+// looked up in the other vectors.
 struct MeshProperties {
     struct Element {                              // volume element (tet)
         std::array<uint32_t, 4> node;             // indices into nodes
@@ -19,6 +19,21 @@ struct MeshProperties {
     struct BoundaryElement {                      // surface element (triangle)
         std::array<uint32_t, 3> node;             // indices into nodes
         uint16_t boundary_condition;              // index into boundary_conditions
+    };
+
+    // What a ray-tracing surface does to an electron that reaches it (Nebula's special
+    // materials). Applies from both sides of the face.
+    enum class SurfaceTag : uint8_t {
+        Mirror,                                   // reflect specularly
+        Terminator,                               // stop tracking the electron
+        Detector,                                 // record the electron as detected
+        DetectorLt50,                             // detect if its energy is below 50 eV
+        DetectorGe50,                             // detect if its energy is 50 eV or more
+    };
+
+    struct TaggedFace {                           // ray-tracing surface triangle (outer or interior face)
+        std::array<uint32_t, 3> node;             // indices into nodes; order as in the mesh file
+        SurfaceTag tag;
     };
 
     enum class BcType { Dirichlet, Neumann, Robin };
@@ -50,6 +65,10 @@ struct MeshProperties {
     // Outer faces with an explicit boundary condition only; unlisted outer faces are
     // natural homogeneous Neumann (g = 0, alpha = 0).
     std::vector<BoundaryElement>       boundary_elements;
+    // Ray-tracing surfaces: faces of one tet (outer) or two tets (interior), each listed
+    // once. Only for ray tracing; the electrostatic stages ignore them. A face may also be in
+    // boundary_elements.
+    std::vector<TaggedFace>            tagged_faces;
     std::vector<BoundaryCondition>     boundary_conditions;
     std::vector<Material>              materials;
     std::vector<TrappedCharge>         charges;             // all trapped charges; grows after every batch

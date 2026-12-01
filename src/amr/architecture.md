@@ -197,8 +197,9 @@ marked, the result is sorted and unique, and ties go by tet index.
 
 Both refiners share one operation (`src/amr/refinement_common.*`): replace a tet by
 children given in its local terms (nodes and edge midpoints). From that local description
-the children's faces inherit the boundary elements they lie in, so boundary triangles are
-split exactly like the tets and keep their condition and orientation. A child keeps its
+the children's faces inherit the boundary elements and tagged faces they lie in, so boundary
+triangles and ray-tracing surfaces (outer or interior) are split exactly like the tets and keep
+their condition or tag and orientation. A child keeps its
 parent's material; children are turned to positive volume; `neighbours` is rebuilt.
 
 `Parents` gives, per new tet, the input tet that contains it, and per new node the two

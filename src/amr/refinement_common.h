@@ -36,6 +36,8 @@ struct WorkTet {
     std::array<uint32_t, 4> node;
     // Per face (opposite node i): the input boundary element it lies in, or no_tag.
     std::array<int32_t, 4> face_tag;
+    // Per face: the input tagged face (MeshProperties::tagged_faces) it lies in, or no_tag.
+    std::array<int32_t, 4> surface_tag;
     uint16_t material;
     uint32_t ancestor;                            // the input tet that contains it
 };
@@ -64,7 +66,7 @@ public:
     double length2(uint32_t a, uint32_t b) const;
 
     // Appends the children of t, given in t's local terms, to `out`. A child keeps t's
-    // material; its faces inherit t's face tags where they lie in a face of t; it is turned
+    // material; its faces inherit t's face and surface tags where they lie in a face of t; it is turned
     // to a positive volume by swapping two nodes if needed.
     void subdivide(const WorkTet& t, std::span<const ChildTemplate> children, std::vector<WorkTet>& out);
 
@@ -76,13 +78,15 @@ private:
     std::string who_;
 };
 
-// The input tets as work tets, with their face tags from the boundary elements.
+// The input tets as work tets, with their face tags from the boundary elements and their
+// surface tags from the tagged faces.
 std::vector<WorkTet> initial_tets(const MeshProperties& input);
 
 // 6 times the signed volume.
 double volume6(const std::vector<std::array<double, 3>>& nodes, const std::array<uint32_t, 4>& n);
 
-// The refined mesh, its parents and the boundary elements from the face tags. The history
+// The refined mesh, its parents, the boundary elements from the face tags and the tagged
+// faces from the surface tags. The history
 // is left to the caller.
 RefinementResult output(const WorkMesh& work, const std::vector<WorkTet>& tets);
 

@@ -61,8 +61,8 @@ data, never run metadata like timing or warnings.
 
 ### MeshProperties (`include/mesh_properties.h`)
 
-The mesh with its materials, boundary conditions, and trapped charges. Elements and boundary
-elements store only indices; coordinates, materials, and boundary conditions are looked up in
+The mesh with its materials, boundary conditions, ray-tracing surfaces, and trapped charges.
+Elements, boundary elements, and tagged faces store only indices; coordinates, materials, and boundary conditions are looked up in
 the other vectors.
 
 ```cpp
@@ -75,6 +75,15 @@ struct MeshProperties {
     struct BoundaryElement {                      // surface element (triangle)
         std::array<uint32_t, 3> node;             // indices into nodes
         uint16_t boundary_condition;              // index into boundary_conditions
+    };
+
+    // What a ray-tracing surface does to an electron that reaches it (Nebula's special
+    // materials). Applies from both sides of the face.
+    enum class SurfaceTag : uint8_t { Mirror, Terminator, Detector, DetectorLt50, DetectorGe50 };
+
+    struct TaggedFace {                           // ray-tracing surface triangle (outer or interior face)
+        std::array<uint32_t, 3> node;             // indices into nodes; order as in the mesh file
+        SurfaceTag tag;
     };
 
     enum class BcType { Dirichlet, Neumann, Robin };
@@ -104,6 +113,7 @@ struct MeshProperties {
     std::vector<std::array<double, 3>> nodes;               // nodes[id] = {x, y, z} in nm
     std::vector<Element>               elements;
     std::vector<BoundaryElement>       boundary_elements;   // outer faces with an explicit BC only; unlisted outer faces are natural (g = 0, alpha = 0)
+    std::vector<TaggedFace>            tagged_faces;        // ray-tracing surfaces (outer or interior faces); ignored by the electrostatic stages
     std::vector<BoundaryCondition>     boundary_conditions;
     std::vector<Material>              materials;
     std::vector<TrappedCharge>         charges;             // all trapped charges; grows after every batch

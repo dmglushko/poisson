@@ -150,11 +150,19 @@ private:
 // What is needed while reading a mesh, next to the mesh itself.
 struct MeshReadState {
     std::unordered_map<long long, uint16_t> volume_index;    // Gmsh physical tag -> index into materials
-    std::unordered_map<long long, uint16_t> surface_index;   // Gmsh physical tag -> index into boundary_conditions
+    struct Surface {
+        std::string name;
+        std::optional<uint16_t> condition;                   // index into boundary_conditions
+        std::optional<MeshProperties::SurfaceTag> tag;       // ray-tracing tag
+        uint64_t triangles = 0;
+    };
+    std::unordered_map<long long, std::size_t> surface_index;  // Gmsh physical tag -> index into surfaces
+    std::vector<Surface> surfaces;
     std::vector<std::string> surface_names;                  // same order as boundary_conditions
     std::vector<uint64_t> node_ids;                          // Gmsh id of every node, same order as nodes
     NodeIndex node_index;
     std::vector<std::size_t> boundary_lines;                 // line of every boundary element
+    std::vector<std::size_t> tagged_lines;                   // line of every tagged face
     std::vector<uint64_t> material_use;                      // tets per material
     std::vector<uint64_t> boundary_use;                      // triangles per boundary condition
 };
@@ -179,6 +187,29 @@ std::optional<MeshProperties::BoundaryCondition> parse_boundary_condition(std::s
         return MeshProperties::BoundaryCondition{BcType::Robin, value, alpha};
     }
     return std::nullopt;
+}
+
+// The ray-tracing tag of a surface name word, as Nebula names its special materials.
+std::optional<MeshProperties::SurfaceTag> parse_surface_tag(std::string_view word) {
+    using SurfaceTag = MeshProperties::SurfaceTag;
+    if (word == "mirror") return SurfaceTag::Mirror;
+    if (word == "terminator") return SurfaceTag::Terminator;
+    if (word == "detector") return SurfaceTag::Detector;
+    if (word == "detector_lt50") return SurfaceTag::DetectorLt50;
+    if (word == "detector_ge50") return SurfaceTag::DetectorGe50;
+    return std::nullopt;
+}
+
+const char* surface_tag_name(MeshProperties::SurfaceTag tag) {
+    using SurfaceTag = MeshProperties::SurfaceTag;
+    switch (tag) {
+    case SurfaceTag::Mirror: return "mirror";
+    case SurfaceTag::Terminator: return "terminator";
+    case SurfaceTag::Detector: return "detector";
+    case SurfaceTag::DetectorLt50: return "detector_lt50";
+    case SurfaceTag::DetectorGe50: return "detector_ge50";
+    }
+    return "?";
 }
 
 void read_mesh_format(TextReader& reader) {
@@ -239,18 +270,42 @@ void read_physical_names(TextReader& reader, MeshProperties& mesh, MeshReadState
             mesh.materials.push_back(material);
         } else if (dimension == 2) {
             if (state.surface_index.contains(tag)) reader.fail("surface tag " + std::to_string(tag) + " is named twice");
-            if (mesh.boundary_conditions.size() > std::numeric_limits<uint16_t>::max()) reader.fail("too many surfaces");
 
-            const auto condition = parse_boundary_condition(name);
-            if (!condition)
-                reader.fail("surface name '" + name + "' is not a boundary condition; expected "
-                            "'<number>V' (Dirichlet), 'D<number>' (Neumann) or 'R<alpha>[,<g>]' (Robin)");
-            if (condition->alpha && *condition->alpha < 0)
-                reader.fail("surface '" + name + "': the Robin coefficient alpha must not be negative");
+            // Up to two words: a boundary condition and a ray-tracing tag, in either order.
+            MeshReadState::Surface surface;
+            surface.name = name;
+            std::optional<MeshProperties::BoundaryCondition> condition;
+            std::string_view rest = name;
+            while (!(rest = trim(rest)).empty()) {
+                std::size_t end = 0;
+                while (end < rest.size() && !is_blank(rest[end])) ++end;
+                const std::string_view word = rest.substr(0, end);
+                rest.remove_prefix(end);
+                if (const auto surface_tag = parse_surface_tag(word)) {
+                    if (surface.tag) reader.fail("surface name '" + name + "' has more than one ray-tracing tag");
+                    surface.tag = surface_tag;
+                } else if (const auto parsed = parse_boundary_condition(word)) {
+                    if (condition) reader.fail("surface name '" + name + "' has more than one boundary condition");
+                    condition = parsed;
+                } else {
+                    reader.fail("surface name '" + name + "': '" + std::string(word) +
+                                "' is not a boundary condition ('<number>V' (Dirichlet), 'D<number>' "
+                                "(Neumann) or 'R<alpha>[,<g>]' (Robin)) or a ray-tracing tag ('mirror', "
+                                "'terminator', 'detector', 'detector_lt50' or 'detector_ge50')");
+                }
+            }
+            if (condition) {
+                if (condition->alpha && *condition->alpha < 0)
+                    reader.fail("surface '" + name + "': the Robin coefficient alpha must not be negative");
+                if (mesh.boundary_conditions.size() > std::numeric_limits<uint16_t>::max())
+                    reader.fail("too many boundary conditions");
+                surface.condition = static_cast<uint16_t>(mesh.boundary_conditions.size());
+                mesh.boundary_conditions.push_back(*condition);
+                state.surface_names.push_back(name);
+            }
 
-            state.surface_index[tag] = static_cast<uint16_t>(mesh.boundary_conditions.size());
-            mesh.boundary_conditions.push_back(*condition);
-            state.surface_names.push_back(name);
+            state.surface_index[tag] = state.surfaces.size();
+            state.surfaces.push_back(std::move(surface));
         }
         // Names of points and lines are not used.
     }
@@ -371,14 +426,22 @@ void read_elements(TextReader& reader, MeshProperties& mesh, MeshReadState& stat
             mesh.elements.push_back({node, material->second});
             ++state.material_use[material->second];
         } else {
-            const auto condition = state.surface_index.find(physical_tag);
-            if (condition == state.surface_index.end())
+            const auto found = state.surface_index.find(physical_tag);
+            if (found == state.surface_index.end())
                 reader.fail("triangle has physical tag " + std::to_string(physical_tag) +
                             ", which is not a named surface in $PhysicalNames");
 
-            mesh.boundary_elements.push_back({{node[0], node[1], node[2]}, condition->second});
-            state.boundary_lines.push_back(reader.line());
-            ++state.boundary_use[condition->second];
+            MeshReadState::Surface& surface = state.surfaces[found->second];
+            ++surface.triangles;
+            if (surface.condition) {
+                mesh.boundary_elements.push_back({{node[0], node[1], node[2]}, *surface.condition});
+                state.boundary_lines.push_back(reader.line());
+                ++state.boundary_use[*surface.condition];
+            }
+            if (surface.tag) {
+                mesh.tagged_faces.push_back({{node[0], node[1], node[2]}, *surface.tag});
+                state.tagged_lines.push_back(reader.line());
+            }
         }
     }
     reader.expect("$EndElements");
@@ -439,9 +502,8 @@ void read_mesh_file(const fs::path& file, MeshProperties& mesh, MeshReadState& s
     for (std::size_t m = 0; m < mesh.materials.size(); ++m)
         if (state.material_use[m] == 0)
             warnings.push_back("volume '" + mesh.materials[m].name + "' has no tetrahedra");
-    for (std::size_t b = 0; b < mesh.boundary_conditions.size(); ++b)
-        if (state.boundary_use[b] == 0)
-            warnings.push_back("surface '" + state.surface_names[b] + "' has no triangles");
+    for (const auto& surface : state.surfaces)
+        if (surface.triangles == 0) warnings.push_back("surface '" + surface.name + "' has no triangles");
     if (mesh.boundary_elements.empty())
         warnings.push_back("the mesh has no boundary conditions");
 }
@@ -474,8 +536,9 @@ void check_potential(const MeshProperties& mesh, const MeshReadState& state, std
 }
 
 // Checks that the mesh fits together: every face belongs to at most two tets, which lie on
-// opposite sides of it; every boundary triangle is a face of a tet and is listed once;
-// the mesh is one piece; every node is used. Fills mesh.neighbours.
+// opposite sides of it; every boundary triangle is an outer face of a tet and is listed
+// once; every tagged face is a face of a tet and is listed once; the mesh is one piece;
+// every node is used. Fills mesh.neighbours.
 void check_geometry(const fs::path& file, MeshProperties& mesh, const MeshReadState& state, std::vector<std::string>& warnings) {
     using Face = std::array<uint32_t, 3>;
     const auto sorted = [](Face face) {
@@ -563,6 +626,35 @@ void check_geometry(const fs::path& file, MeshProperties& mesh, const MeshReadSt
             message += " with another boundary condition ('" + state.surface_names[bc_first] + "' and '" +
                        state.surface_names[bc_second] + "')";
         fail(file, state.boundary_lines[second], message);
+    }
+
+    // Every tagged face must be a face of one tet (outer) or two (interior), listed only once.
+    struct TaggedFace {
+        Face face;
+        std::size_t index;
+    };
+    std::vector<TaggedFace> tagged_faces;
+    tagged_faces.reserve(mesh.tagged_faces.size());
+    for (std::size_t i = 0; i < mesh.tagged_faces.size(); ++i) {
+        const Face face = sorted(mesh.tagged_faces[i].node);
+        const auto found = std::lower_bound(faces.begin(), faces.end(), face,
+                                            [](const TetFace& a, const Face& b) { return a.face < b; });
+        if (found == faces.end() || found->face != face)
+            fail(file, state.tagged_lines[i], "triangle with " + describe(face) + " is not a face of any tetrahedron");
+        tagged_faces.push_back({face, i});
+    }
+    std::sort(tagged_faces.begin(), tagged_faces.end(), [](const TaggedFace& a, const TaggedFace& b) {
+        return a.face != b.face ? a.face < b.face : a.index < b.index;
+    });
+    for (std::size_t i = 1; i < tagged_faces.size(); ++i) {
+        if (tagged_faces[i].face != tagged_faces[i - 1].face) continue;
+        const std::size_t first = tagged_faces[i - 1].index, second = tagged_faces[i].index;
+        std::string message = "triangle with " + describe(tagged_faces[i].face) +
+                              " already has a ray-tracing tag from line " + std::to_string(state.tagged_lines[first]);
+        if (mesh.tagged_faces[first].tag != mesh.tagged_faces[second].tag)
+            message += std::string(" ('") + surface_tag_name(mesh.tagged_faces[first].tag) + "' and '" +
+                       surface_tag_name(mesh.tagged_faces[second].tag) + "')";
+        fail(file, state.tagged_lines[second], message);
     }
 
     // The mesh should be one piece: every tet reachable from the first one through shared faces.

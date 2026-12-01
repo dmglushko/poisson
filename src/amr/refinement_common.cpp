@@ -85,25 +85,55 @@ void WorkMesh::subdivide(const WorkTet& t, std::span<const ChildTemplate> childr
             unsigned used = 0;
             for (int r = 0; r < 4; ++r)
                 if (r != q) used |= mask[r];
-            child.face_tag[q] = std::popcount(used) == 3 ? t.face_tag[std::countr_zero(~used & 0xFu)] : no_tag;
+            const bool in_face = std::popcount(used) == 3;
+            const int face = std::countr_zero(~used & 0xFu);
+            child.face_tag[q] = in_face ? t.face_tag[face] : no_tag;
+            child.surface_tag[q] = in_face ? t.surface_tag[face] : no_tag;
         }
         const double v = volume6(nodes, child.node);
         if (v == 0) throw std::logic_error(who_ + ": made a tet of zero volume");
         if (v < 0) {
             std::swap(child.node[2], child.node[3]);
             std::swap(child.face_tag[2], child.face_tag[3]);
+            std::swap(child.surface_tag[2], child.surface_tag[3]);
         }
         child.ancestor = t.ancestor;
         out.push_back(child);
     }
 }
 
+namespace {
+
+// (sorted nodes, index) of every triangle, sorted, for find_face.
+template <class Triangle>
+std::vector<std::pair<Key, int32_t>> face_index(const std::vector<Triangle>& triangles) {
+    std::vector<std::pair<Key, int32_t>> index;
+    index.reserve(triangles.size());
+    for (std::size_t b = 0; b < triangles.size(); ++b) index.emplace_back(sorted(triangles[b].node), static_cast<int32_t>(b));
+    std::sort(index.begin(), index.end());
+    return index;
+}
+
+int32_t find_face(const std::vector<std::pair<Key, int32_t>>& index, const Key& key) {
+    const auto found = std::lower_bound(index.begin(), index.end(), std::make_pair(key, int32_t{-1}));
+    return found != index.end() && found->first == key ? found->second : no_tag;
+}
+
+// The triangle's nodes turned to the orientation of `original` (a triangle of the input mesh
+// it lies in).
+Key orient_like(const MeshProperties& input, const Key& original, const std::vector<Vec3>& nodes, Key face) {
+    const Vec3 n_in = cross(sub(input.nodes[original[1]], input.nodes[original[0]]),
+                            sub(input.nodes[original[2]], input.nodes[original[0]]));
+    const Vec3 n_out = cross(sub(nodes[face[1]], nodes[face[0]]), sub(nodes[face[2]], nodes[face[0]]));
+    if (dot(n_in, n_out) < 0) std::swap(face[1], face[2]);
+    return face;
+}
+
+} // namespace
+
 std::vector<WorkTet> initial_tets(const MeshProperties& input) {
-    std::vector<std::pair<Key, int32_t>> boundary;
-    boundary.reserve(input.boundary_elements.size());
-    for (std::size_t b = 0; b < input.boundary_elements.size(); ++b)
-        boundary.emplace_back(sorted(input.boundary_elements[b].node), static_cast<int32_t>(b));
-    std::sort(boundary.begin(), boundary.end());
+    const auto boundary = face_index(input.boundary_elements);
+    const auto surfaces = face_index(input.tagged_faces);
 
     std::vector<WorkTet> tets(input.elements.size());
     for (uint32_t k = 0; k < input.elements.size(); ++k) {
@@ -113,8 +143,8 @@ std::vector<WorkTet> initial_tets(const MeshProperties& input) {
         t.ancestor = k;
         for (int i = 0; i < 4; ++i) {
             const Key key = sorted(face_nodes(t.node, i));
-            const auto found = std::lower_bound(boundary.begin(), boundary.end(), std::make_pair(key, int32_t{-1}));
-            t.face_tag[i] = found != boundary.end() && found->first == key ? found->second : no_tag;
+            t.face_tag[i] = find_face(boundary, key);
+            t.surface_tag[i] = find_face(surfaces, key);
         }
     }
     return tets;
@@ -133,30 +163,35 @@ RefinementResult output(const WorkMesh& work, const std::vector<WorkTet>& tets) 
         Key nodes;
         int32_t tag;
     };
-    std::vector<Tagged> tagged;
+    std::vector<Tagged> tagged, surfaces;
     for (const WorkTet& t : tets) {
         mesh.elements.push_back({t.node, t.material});
         result.parents.elements.push_back(t.ancestor);
-        for (int i = 0; i < 4; ++i)
-            if (t.face_tag[i] != no_tag) {
-                const Key nodes = face_nodes(t.node, i);
-                tagged.push_back({sorted(nodes), nodes, t.face_tag[i]});
-            }
+        for (int i = 0; i < 4; ++i) {
+            if (t.face_tag[i] == no_tag && t.surface_tag[i] == no_tag) continue;
+            const Key nodes = face_nodes(t.node, i);
+            if (t.face_tag[i] != no_tag) tagged.push_back({sorted(nodes), nodes, t.face_tag[i]});
+            if (t.surface_tag[i] != no_tag) surfaces.push_back({sorted(nodes), nodes, t.surface_tag[i]});
+        }
     }
     // A tagged interior face is seen from both sides; keep it once.
-    std::sort(tagged.begin(), tagged.end(), [](const Tagged& a, const Tagged& b) { return a.key < b.key; });
-    tagged.erase(std::unique(tagged.begin(), tagged.end(), [](const Tagged& a, const Tagged& b) { return a.key == b.key; }),
-                 tagged.end());
+    const auto unique_faces = [](std::vector<Tagged>& faces) {
+        std::sort(faces.begin(), faces.end(), [](const Tagged& a, const Tagged& b) { return a.key < b.key; });
+        faces.erase(std::unique(faces.begin(), faces.end(), [](const Tagged& a, const Tagged& b) { return a.key == b.key; }),
+                    faces.end());
+    };
+    unique_faces(tagged);
+    unique_faces(surfaces);
+    // Each keeps the orientation of the input triangle it lies in.
     mesh.boundary_elements.reserve(tagged.size());
     for (const Tagged& f : tagged) {
-        // Same orientation as the input triangle it lies in.
         const auto& original = input.boundary_elements[f.tag];
-        const Vec3 n_in = cross(sub(input.nodes[original.node[1]], input.nodes[original.node[0]]),
-                                sub(input.nodes[original.node[2]], input.nodes[original.node[0]]));
-        Key nodes = f.nodes;
-        const Vec3 n_out = cross(sub(mesh.nodes[nodes[1]], mesh.nodes[nodes[0]]), sub(mesh.nodes[nodes[2]], mesh.nodes[nodes[0]]));
-        if (dot(n_in, n_out) < 0) std::swap(nodes[1], nodes[2]);
-        mesh.boundary_elements.push_back({nodes, original.boundary_condition});
+        mesh.boundary_elements.push_back({orient_like(input, original.node, mesh.nodes, f.nodes), original.boundary_condition});
+    }
+    mesh.tagged_faces.reserve(surfaces.size());
+    for (const Tagged& f : surfaces) {
+        const auto& original = input.tagged_faces[f.tag];
+        mesh.tagged_faces.push_back({orient_like(input, original.node, mesh.nodes, f.nodes), original.tag});
     }
 
     mesh.boundary_conditions = input.boundary_conditions;

@@ -32,6 +32,12 @@ RefinementResult Refiner::refine(const MeshProperties& mesh, std::span<const uin
                                         std::to_string(mesh.boundary_elements[b].boundary_condition) +
                                         ", but the mesh has " + std::to_string(mesh.boundary_conditions.size()));
     }
+    for (std::size_t f = 0; f < mesh.tagged_faces.size(); ++f)
+        for (uint32_t node : mesh.tagged_faces[f].node)
+            if (node >= mesh.nodes.size())
+                throw std::invalid_argument(who + ": tagged face " + std::to_string(f) + " has node " +
+                                            std::to_string(node) + ", but the mesh has " +
+                                            std::to_string(mesh.nodes.size()) + " nodes");
     for (uint32_t k : marked)
         if (k >= mesh.elements.size())
             throw std::invalid_argument(who + ": marked tet " + std::to_string(k) + " is out of range (" +

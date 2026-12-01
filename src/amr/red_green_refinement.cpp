@@ -152,6 +152,7 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
         parent.material = tets[members_of[g].front()].material;
         parent.ancestor = members_of[g].front();
         parent.face_tag = {no_tag, no_tag, no_tag, no_tag};
+        parent.surface_tag = {no_tag, no_tag, no_tag, no_tag};
         const int32_t reopened_id = static_cast<int32_t>(reopened_members.size());
         reopened_members.push_back(members_of[g]);
         // The parent's face tags, from the member faces that lie in them.
@@ -173,8 +174,10 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
                 unsigned used = 0;
                 for (int r = 0; r < 4; ++r)
                     if (r != q) used |= mask[r];
-                if (std::popcount(used) == 3 && member.face_tag[q] != no_tag)
-                    parent.face_tag[std::countr_zero(~used & 0xFu)] = member.face_tag[q];
+                if (std::popcount(used) != 3) continue;
+                const int face = std::countr_zero(~used & 0xFu);
+                if (member.face_tag[q] != no_tag) parent.face_tag[face] = member.face_tag[q];
+                if (member.surface_tag[q] != no_tag) parent.surface_tag[face] = member.surface_tag[q];
             }
         }
         tets.push_back(parent);

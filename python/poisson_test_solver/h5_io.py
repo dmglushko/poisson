@@ -29,6 +29,13 @@ BC_DIRICHLET: int = 0
 BC_NEUMANN: int = 1
 BC_ROBIN: int = 2
 
+# MeshProperties::SurfaceTag (ray-tracing surfaces; the electrostatic solver ignores them).
+SURFACE_MIRROR: int = 0
+SURFACE_TERMINATOR: int = 1
+SURFACE_DETECTOR: int = 2
+SURFACE_DETECTOR_LT50: int = 3
+SURFACE_DETECTOR_GE50: int = 4
+
 
 @dataclass(frozen=True)
 class MeshData:
@@ -51,6 +58,8 @@ class MeshData:
     charge_values: np.ndarray             # (Q,) int32
     neighbours: np.ndarray                # (E, 4) uint32
     screened: bool = True
+    tagged_faces: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.uint32))  # (T, 3) uint32
+    tagged_face_tags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))     # (T,) uint8
 
 
 @dataclass(frozen=True)
@@ -367,6 +376,15 @@ def read_mesh_properties(path: Path | str) -> MeshData:
             p, "boundary_elements/boundary_condition", boundary_element_bcs, int(bc_type.shape[0]), "boundary condition"
         )
 
+        g_tf = _open_group(h5, p, "tagged_faces")
+        tagged_faces = _read_dataset(g_tf, p, "node", "<u4", 3)
+        tagged_face_tags = _read_dataset(g_tf, p, "tag", "<u1")
+        if tagged_faces.shape[0] != tagged_face_tags.shape[0]:
+            raise RuntimeError(f"{p}: tagged_faces/node and tagged_faces/tag size mismatch")
+        _require_below(p, "tagged_faces/node", tagged_faces, n_nodes, "node")
+        if tagged_face_tags.size > 0 and int(np.max(tagged_face_tags)) > SURFACE_DETECTOR_GE50:
+            raise RuntimeError(f"{p}: invalid SurfaceTag value {int(np.max(tagged_face_tags))}")
+
         g_ch = _open_group(h5, p, "charges")
         charge_positions = _read_dataset(g_ch, p, "position", "<f8", 3)
         charge_values = _read_dataset(g_ch, p, "value", "<i4")
@@ -400,6 +418,8 @@ def read_mesh_properties(path: Path | str) -> MeshData:
         charge_values=charge_values,
         neighbours=neighbours,
         screened=(screened_raw != 0),
+        tagged_faces=tagged_faces,
+        tagged_face_tags=tagged_face_tags,
     )
 
 
@@ -420,6 +440,10 @@ def write_mesh_properties(path: Path | str, mesh: MeshData) -> None:
             g_be = _create_group(h5, "boundary_elements")
             _create_dataset(g_be, "node", mesh.boundary_elements.reshape(-1, 3), "<u4")
             _create_dataset(g_be, "boundary_condition", mesh.boundary_element_bcs.reshape(-1), "<u2")
+
+            g_tf = _create_group(h5, "tagged_faces")
+            _create_dataset(g_tf, "node", mesh.tagged_faces.reshape(-1, 3), "<u4")
+            _create_dataset(g_tf, "tag", mesh.tagged_face_tags.reshape(-1), "<u1")
 
             g_bc = _create_group(h5, "boundary_conditions")
             _create_dataset(g_bc, "type", mesh.bc_type.reshape(-1), "<u1")

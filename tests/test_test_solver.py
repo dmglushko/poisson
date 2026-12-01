@@ -54,7 +54,7 @@ try:
     )
     from poisson_test_solver import cli as ts_cli
     from poisson_test_solver import stages as ts_stages
-    from poisson_test_solver.h5_io import BC_DIRICHLET, BC_NEUMANN, BC_ROBIN
+    from poisson_test_solver.h5_io import BC_DIRICHLET, BC_NEUMANN, BC_ROBIN, SURFACE_DETECTOR, SURFACE_MIRROR
     from poisson_test_solver.locate import compute_face_neighbours, locate_charges
     from poisson_test_solver.stages import make_solve_stage
     from poisson_test_solver.stages import assemble as stage_assemble
@@ -652,9 +652,18 @@ class TestIOAndCoreHelpers(unittest.TestCase):
 
     def test_strict_h5_validation_rejects_malformed_files(self) -> None:
         mesh = _build_box_mesh(2, 1, 1, lx=2.0, screened=False)
+        # An interior mirror and an outer detector (one of the boundary triangles).
+        interior = mesh.elements[0][:3]
+        mesh = _replace_mesh(
+            mesh,
+            tagged_faces=np.vstack([interior, mesh.boundary_elements[0]]).astype(np.uint32),
+            tagged_face_tags=np.array([SURFACE_MIRROR, SURFACE_DETECTOR], dtype=np.uint8),
+        )
         good_mesh = self.tmp / "good_mesh.h5"
         write_mesh_properties(good_mesh, mesh)
-        read_mesh_properties(good_mesh)
+        loaded = read_mesh_properties(good_mesh)
+        np.testing.assert_array_equal(loaded.tagged_faces, mesh.tagged_faces)
+        np.testing.assert_array_equal(loaded.tagged_face_tags, mesh.tagged_face_tags)
 
         ap = AssembledProblemData(
             A=sparse.csc_matrix(np.array([[2.0, -1.0, 0.0], [-1.0, 2.5, 0.5], [0.0, 0.5, 4.0]])),
@@ -692,6 +701,13 @@ class TestIOAndCoreHelpers(unittest.TestCase):
                          np.asarray(h5["elements/node"][()])).astype("<u4")), "out-of-range node", True),
             ("bad_neighbour", lambda h5: _replace_dataset(
                 h5, "neighbours", np.full(h5["neighbours"].shape, 500, dtype="<u4")), "out-of-range element", True),
+            ("bad_surface_tag", lambda h5: _replace_dataset(
+                h5, "tagged_faces/tag", np.array([0, 5], dtype="<u1")), "SurfaceTag", True),
+            ("tagged_node_idx", lambda h5: _replace_dataset(
+                h5, "tagged_faces/node", np.full(h5["tagged_faces/node"].shape, 1000, dtype="<u4")),
+             "tagged_faces/node references out-of-range", True),
+            ("tagged_size_mismatch", lambda h5: _replace_dataset(
+                h5, "tagged_faces/tag", np.array([0], dtype="<u1")), "size mismatch", True),
             ("bad_screened", set_attr_u32("screened", 2), "screened", True),
             ("screened_u8", lambda h5: h5.attrs.create("screened", np.uint8(1), dtype="<u1"), "uint32", True),
             ("screened_31bit", _set_31bit_screened, "uint32", True),
@@ -733,6 +749,10 @@ class TestIOAndCoreHelpers(unittest.TestCase):
                 ok = subprocess.run([str(tool), kind, str(good), str(self.tmp / f"rt_{kind}.h5")],
                                     capture_output=True, text=True)
                 self.assertEqual(ok.returncode, 0, ok.stderr)
+                if kind == "mesh":
+                    rt = read_mesh_properties(self.tmp / "rt_mesh.h5")
+                    np.testing.assert_array_equal(rt.tagged_faces, mesh.tagged_faces)
+                    np.testing.assert_array_equal(rt.tagged_face_tags, mesh.tagged_face_tags)
             for name, mutate, regex, cpp_rejects in cases:
                 with self.subTest(kind=kind, case=name):
                     bad = _mutate_h5(good, self.tmp / f"bad_{kind}_{name}.h5", mutate)

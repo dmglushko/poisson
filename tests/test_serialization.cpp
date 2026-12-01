@@ -109,6 +109,10 @@ MeshProperties make_sample_mesh() {
         {{0, 2, 4}, 1},
         {{1, 2, 3}, 2},
     };
+    mesh.tagged_faces = {
+        {{2, 1, 0}, MeshProperties::SurfaceTag::Mirror},         // interior
+        {{1, 2, 3}, MeshProperties::SurfaceTag::DetectorGe50},   // also a boundary element
+    };
     mesh.boundary_conditions = {
         {MeshProperties::BcType::Dirichlet, 0.0, std::nullopt},
         {MeshProperties::BcType::Neumann, 1.5, std::nullopt},
@@ -153,6 +157,11 @@ void test_mesh_roundtrip_and_determinism(const fs::path& dir) {
     CHECK(loaded.boundary_elements.size() == 3);
     CHECK(loaded.boundary_elements[2].node == mesh.boundary_elements[2].node);
     CHECK(loaded.boundary_elements[2].boundary_condition == 2);
+    CHECK(loaded.tagged_faces.size() == 2);
+    CHECK(loaded.tagged_faces[0].node == mesh.tagged_faces[0].node &&
+          loaded.tagged_faces[0].tag == MeshProperties::SurfaceTag::Mirror);
+    CHECK(loaded.tagged_faces[1].node == mesh.tagged_faces[1].node &&
+          loaded.tagged_faces[1].tag == MeshProperties::SurfaceTag::DetectorGe50);
     CHECK(loaded.boundary_conditions.size() == 3);
     CHECK(loaded.boundary_conditions[0].type == MeshProperties::BcType::Dirichlet &&
           !loaded.boundary_conditions[0].alpha);
@@ -183,7 +192,8 @@ void test_mesh_roundtrip_and_determinism(const fs::path& dir) {
     poisson::io::write_mesh_properties(empty_file, empty);
     const MeshProperties empty_loaded = poisson::io::read_mesh_properties(empty_file);
     CHECK(empty_loaded.nodes.empty() && empty_loaded.elements.empty() && empty_loaded.materials.empty() &&
-          empty_loaded.charges.empty() && empty_loaded.screened && empty_loaded.neighbours.empty());
+          empty_loaded.charges.empty() && empty_loaded.screened && empty_loaded.neighbours.empty() &&
+          empty_loaded.tagged_faces.empty());
 }
 
 void test_other_data_classes(const fs::path& dir) {
@@ -336,6 +346,9 @@ void test_info_json(const fs::path& dir) {
     CHECK(read_bytes(dir / "sr_info.json").find("\"iterations\": 42") != std::string::npos);
 }
 
+template <typename T>
+void overwrite_dataset(const fs::path& file, const char* name, const std::vector<T>& values, hid_t mem_type);
+
 void test_malformed_h5_rejected(const fs::path& dir) {
     // 1. Non-scalar array-valued schema attribute must be rejected (no buffer overrun).
     {
@@ -396,6 +409,20 @@ void test_malformed_h5_rejected(const fs::path& dir) {
         const fs::path bad = dir / "dangling_node.h5";
         poisson::io::write_mesh_properties(bad, broken);
         CHECK_THROWS(poisson::io::read_mesh_properties(bad), "out-of-range node index");
+    }
+
+    // 4b. Tagged faces: out-of-range node index and unknown tag must be rejected.
+    {
+        MeshProperties broken = make_sample_mesh();
+        broken.tagged_faces[1].node[2] = 999;
+        const fs::path bad = dir / "dangling_tagged_node.h5";
+        poisson::io::write_mesh_properties(bad, broken);
+        CHECK_THROWS(poisson::io::read_mesh_properties(bad), "tagged_faces/node references out-of-range node index");
+
+        const fs::path bad_tag = dir / "bad_surface_tag.h5";
+        poisson::io::write_mesh_properties(bad_tag, make_sample_mesh());
+        overwrite_dataset(bad_tag, "tagged_faces/tag", std::vector<uint8_t>{0, 7}, H5T_NATIVE_UINT8);
+        CHECK_THROWS(poisson::io::read_mesh_properties(bad_tag), "invalid SurfaceTag value 7");
     }
 
     // 5. Out-of-range row index in AssembledProblem must be rejected.

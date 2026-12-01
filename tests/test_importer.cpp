@@ -442,6 +442,62 @@ void test_small_files(const fs::path& dir) {
     CHECK_THROWS(importer.import_mesh(broken("$Elements\n4", "$Elements\n5\n9 2 2 9 1 40 20 10")),
                  "with another boundary condition ('D0' and '0V')");
 
+    // ---- ray-tracing surface tags
+    {
+        using SurfaceTag = MeshProperties::SurfaceTag;
+        // A mirror on the interior face (10, 20, 30) and an outer face that is both a Robin
+        // boundary and a detector.
+        const auto tagged = [&](const std::string& names, const std::string& elements) {
+            return write_file(dir, "tagged.msh",
+                              replaced(replaced(small_mesh, "$PhysicalNames\n4", "$PhysicalNames\n" + names),
+                                       "$Elements\n4", "$Elements\n" + elements));
+        };
+        const std::string names = "6\n2 11 \"mirror\"\n2 12 \"detector_ge50 R0.5\"";
+        const std::string elements = "6\n7 2 2 11 1 30 20 10\n8 2 2 12 1 20 30 50";
+        const MeshImportResult result = importer.import_mesh(tagged(names, elements), {material_file});
+        const MeshProperties& m = result.mesh;
+        CHECK(m.tagged_faces.size() == 2);
+        CHECK((m.tagged_faces[0].node == std::array<uint32_t, 3>{2, 1, 0}));   // node order kept
+        CHECK(m.tagged_faces[0].tag == SurfaceTag::Mirror);
+        CHECK((m.tagged_faces[1].node == std::array<uint32_t, 3>{1, 2, 4}));
+        CHECK(m.tagged_faces[1].tag == SurfaceTag::DetectorGe50);
+        CHECK(m.boundary_conditions.size() == 3);
+        // The tagged surfaces are named first, so the Robin condition and its triangle come first.
+        CHECK(m.boundary_conditions[0].type == MeshProperties::BcType::Robin && m.boundary_conditions[0].alpha == 0.5);
+        CHECK(m.boundary_elements.size() == 3);
+        CHECK((m.boundary_elements[0].node == std::array<uint32_t, 3>{1, 2, 4}));
+        CHECK(m.boundary_elements[0].boundary_condition == 0);
+        CHECK(result.info.warnings.size() == 1);   // only the reoriented tet
+
+        // Every tag word; a tag before or after the condition.
+        const MeshImportResult words = importer.import_mesh(
+            tagged("6\n2 11 \"terminator\"\n2 12 \"D0 detector_lt50\"", elements), {material_file});
+        CHECK(words.mesh.tagged_faces[0].tag == SurfaceTag::Terminator);
+        CHECK(words.mesh.tagged_faces[1].tag == SurfaceTag::DetectorLt50);
+        CHECK(importer.import_mesh(tagged("6\n2 11 \"detector\"\n2 12 \"mirror\"", elements)).mesh.tagged_faces[0].tag ==
+              SurfaceTag::Detector);
+        // A tag-only surface adds no boundary condition.
+        const MeshImportResult only_tags = importer.import_mesh(tagged("6\n2 11 \"mirror\"\n2 12 \"terminator\"", elements));
+        CHECK(only_tags.mesh.boundary_conditions.size() == 2 && only_tags.mesh.boundary_elements.size() == 2);
+        // The same triangle under "0V" and under "mirror" is in both lists.
+        const MeshImportResult both = importer.import_mesh(tagged(names, "5\n7 2 2 11 1 40 20 10"));
+        CHECK(both.mesh.boundary_elements.size() == 2 && both.mesh.tagged_faces.size() == 1);
+        CHECK(has_warning(both.info.warnings, "surface 'detector_ge50 R0.5' has no triangles"));
+
+        CHECK_THROWS(importer.import_mesh(tagged("5\n2 11 \"mirror terminator\"", "4")), "more than one ray-tracing tag");
+        CHECK_THROWS(importer.import_mesh(tagged("5\n2 11 \"0V D0\"", "4")), "more than one boundary condition");
+        CHECK_THROWS(importer.import_mesh(tagged("5\n2 11 \"mirror glass\"", "4")),
+                     "'glass' is not a boundary condition");
+        CHECK_THROWS(importer.import_mesh(tagged("5\n2 11 \"Mirror\"", "4")), "is not a boundary condition");
+        CHECK_THROWS(importer.import_mesh(tagged(names, "5\n7 2 2 11 1 20 40 50")), "not a face of any tetrahedron");
+        CHECK_THROWS(importer.import_mesh(tagged("6\n2 11 \"mirror\"\n2 12 \"terminator\"",
+                                                 "6\n7 2 2 11 1 30 20 10\n8 2 2 12 1 10 20 30")),
+                     "already has a ray-tracing tag from line 23 ('mirror' and 'terminator')");
+        // A boundary condition on an interior face is still an error.
+        CHECK_THROWS(importer.import_mesh(tagged("5\n2 11 \"0V mirror\"", "5\n7 2 2 11 1 30 20 10")),
+                     "is an interior face shared by two tetrahedra");
+    }
+
     // A node that no tet uses is only a warning.
     const MeshImportResult unused_node = importer.import_mesh(broken("$Nodes\n5", "$Nodes\n6\n60 5 5 5"));
     CHECK(has_warning(unused_node.info.warnings, "1 nodes do not belong to any tetrahedron"));

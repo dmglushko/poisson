@@ -61,9 +61,9 @@ struct RefinementResult {
     };
 
     // The refined mesh: nodes (the input nodes first, unchanged), elements (a child keeps
-    // its parent's material), boundary_elements (split with the tets, keeping their
-    // boundary condition and orientation), neighbours (rebuilt). boundary_conditions,
-    // materials and charges are copied.
+    // its parent's material), boundary_elements and tagged_faces (split with the tets,
+    // keeping their boundary condition or tag and orientation), neighbours (rebuilt).
+    // boundary_conditions, materials and charges are copied.
     MeshProperties    mesh;
     Parents           parents;
     RefinementHistory history;
