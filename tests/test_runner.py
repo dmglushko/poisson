@@ -975,6 +975,15 @@ pathlib.Path(a.info_out).write_text(json.dumps({{"time": 0.015}}))
         self.assertNotEqual(bad_int.returncode, 0)
         self.assertIn("32-bit integer", bad_int.stderr)
 
+        valid_cfg = config_for("kelly", "red_green")
+        repeated = run_adapt_raw(valid_cfg, ["--out", str(self.tmp / "second_out.h5")])
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertIn("--out is given twice", repeated.stderr)
+        directory = run_adapt_raw(valid_cfg, ["--info-out", str(self.tmp)])
+        self.assertNotEqual(directory.returncode, 0)
+        self.assertIn("is a directory", directory.stderr)
+        self.assertFalse((self.tmp / "check_out.h5").exists())
+
     def test_consensus_runner_fixes(self) -> None:
         """Verifies experiment-wide lease, negative max_bytes rejection, ephemeral cleanup, and spec_hash+version."""
         blob_bin = write_executable(

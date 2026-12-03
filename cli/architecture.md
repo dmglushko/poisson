@@ -84,6 +84,8 @@ poisson_adapt --mesh <mesh.h5> --solution <nodal_field.h5> --config <config.json
 - The Python `adapt_mesh` helper always requests all five `.h5` outputs.
 - The adapter's `max_elements` setting caps the refined tet count including conformity
   closure. At or above the cap, the CLI can estimate the input mesh and return it unchanged.
+- The shared stage CLI parser rejects repeated flags. Directory outputs are rejected before
+  any file is staged.
 
 ## Verification CLI (`cli/verification/`)
 

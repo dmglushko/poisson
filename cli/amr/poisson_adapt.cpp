@@ -7,20 +7,18 @@
 #include "amr/refine_to_size.h"
 #include "amr/residual_estimator.h"
 #include "amr/trajectory_estimator.h"
-#include "cli/common/cli_utils.h"
 #include "cli/common/simple_json.h"
+#include "cli/common/stage_cli.h"
 #include "io/amr_io.h"
 #include "io/mesh_io.h"
 
 #include <cstdlib>
-#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
-#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -42,13 +40,6 @@ void print_usage(std::ostream& out) {
         << "--parents-out is the identity map, so the outputs always describe the mesh to continue with.\n";
 }
 
-// One output file, written to a sibling staging path and renamed into place only after
-// every output has been written successfully.
-struct StagedOutput {
-    fs::path                       target;
-    fs::path                       staged;
-    poisson::cli::TempFileCleanup  guard{{}};
-};
 void reject_unknown_keys(const JsonValue::Object& obj, const std::set<std::string>& allowed,
                          const std::string& section) {
     for (const auto& [k, _] : obj) {
@@ -232,93 +223,32 @@ ParsedConfig parse_config(const JsonValue& root) {
 }   // namespace
 
 int main(int argc, char** argv) {
-    std::optional<fs::path> mesh_file;
-    std::optional<fs::path> solution_file;
-    std::optional<fs::path> config_file;
-    std::optional<fs::path> state_in_file;
-    std::optional<fs::path> out_file;
-    std::optional<fs::path> parents_out_file;
-    std::optional<fs::path> state_out_file;
-    std::optional<fs::path> eta_out_file;
-    std::optional<fs::path> marked_out_file;
-    std::optional<fs::path> info_out_file;
-
-    auto require_value = [&](int& i, std::string_view flag) -> fs::path {
-        if (i + 1 >= argc) {
-            std::cerr << "error: missing value for " << flag << "\n";
-            std::exit(EXIT_FAILURE);
-        }
-        return fs::path(argv[++i]);
-    };
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        if (arg == "-h" || arg == "--help") {
+    try {
+        const auto flags = poisson::cli::parse_flags(
+            argc, argv, {"--mesh", "--solution", "--config", "--state", "--out", "--parents-out",
+                         "--state-out", "--eta-out", "--marked-out", "--info-out"});
+        if (flags.contains("--help")) {
             print_usage(std::cout);
             return EXIT_SUCCESS;
-        } else if (arg == "--mesh") {
-            mesh_file = require_value(i, arg);
-        } else if (arg == "--solution") {
-            solution_file = require_value(i, arg);
-        } else if (arg == "--config") {
-            config_file = require_value(i, arg);
-        } else if (arg == "--state") {
-            state_in_file = require_value(i, arg);
-        } else if (arg == "--out") {
-            out_file = require_value(i, arg);
-        } else if (arg == "--parents-out") {
-            parents_out_file = require_value(i, arg);
-        } else if (arg == "--state-out") {
-            state_out_file = require_value(i, arg);
-        } else if (arg == "--eta-out") {
-            eta_out_file = require_value(i, arg);
-        } else if (arg == "--marked-out") {
-            marked_out_file = require_value(i, arg);
-        } else if (arg == "--info-out") {
-            info_out_file = require_value(i, arg);
-        } else {
-            std::cerr << "error: unknown argument '" << arg << "'\n";
+        }
+        if (!flags.contains("--mesh") || !flags.contains("--solution") || !flags.contains("--config") ||
+            !flags.contains("--out")) {
+            std::cerr << "error: --mesh, --solution, --config, and --out are required\n";
             print_usage(std::cerr);
             return EXIT_FAILURE;
         }
-    }
+        std::vector<fs::path> inputs{flags.at("--mesh"), flags.at("--solution"), flags.at("--config")};
+        if (flags.contains("--state")) inputs.push_back(flags.at("--state"));
+        std::vector<std::pair<std::string, fs::path>> outputs{{"--out", flags.at("--out")}};
+        for (const char* flag : {"--parents-out", "--state-out", "--eta-out", "--marked-out", "--info-out"})
+            if (flags.contains(flag)) outputs.emplace_back(flag, flags.at(flag));
+        poisson::cli::reject_aliasing(inputs, outputs);
 
-    if (!mesh_file || !solution_file || !config_file || !out_file) {
-        std::cerr << "error: --mesh, --solution, --config, and --out are required\n";
-        print_usage(std::cerr);
-        return EXIT_FAILURE;
-    }
-
-    std::vector<fs::path> inputs = {*mesh_file, *solution_file, *config_file};
-    if (state_in_file) inputs.push_back(*state_in_file);
-    std::vector<std::pair<std::string, fs::path>> outputs = {{"--out", *out_file}};
-    if (parents_out_file) outputs.emplace_back("--parents-out", *parents_out_file);
-    if (state_out_file) outputs.emplace_back("--state-out", *state_out_file);
-    if (eta_out_file) outputs.emplace_back("--eta-out", *eta_out_file);
-    if (marked_out_file) outputs.emplace_back("--marked-out", *marked_out_file);
-    if (info_out_file) outputs.emplace_back("--info-out", *info_out_file);
-
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-        for (const auto& inp : inputs) {
-            if (poisson::cli::paths_alias(outputs[i].second, inp)) {
-                std::cerr << "error: " << outputs[i].first << " aliases input file '" << inp.string() << "'\n";
-                return EXIT_FAILURE;
-            }
-        }
-        for (std::size_t j = i + 1; j < outputs.size(); ++j) {
-            if (poisson::cli::paths_alias(outputs[i].second, outputs[j].second)) {
-                std::cerr << "error: " << outputs[i].first << " aliases " << outputs[j].first << "\n";
-                return EXIT_FAILURE;
-            }
-        }
-    }
-
-    try {
-        const ParsedConfig cfg = parse_config(poisson::cli::parse_json_file(*config_file));
-        const MeshProperties mesh = poisson::io::read_mesh_properties(*mesh_file);
-        const poisson::io::NodalField field = poisson::io::read_nodal_field(*solution_file);
+        const ParsedConfig cfg = parse_config(poisson::cli::parse_json_file(flags.at("--config")));
+        const MeshProperties mesh = poisson::io::read_mesh_properties(flags.at("--mesh"));
+        const poisson::io::NodalField field = poisson::io::read_nodal_field(flags.at("--solution"));
         ErrorBasedAdapter::State state_in;
-        if (state_in_file) state_in = poisson::io::read_adaptation_state(*state_in_file);
+        if (flags.contains("--state")) state_in = poisson::io::read_adaptation_state(flags.at("--state"));
 
         RefinementInput ref_input;
         ref_input.u = field.u;
@@ -335,48 +265,35 @@ int main(int argc, char** argv) {
         const bool adapted = result.status == AdaptationStatus::adapted;
         const MeshProperties& out_mesh = adapted ? *result.mesh : mesh;
 
-        std::deque<StagedOutput> staged;   // deque: emplace_back never moves (and so never deletes) earlier entries
-        auto stage_output = [&](const fs::path& target, const char* tag, const auto& write) {
-            StagedOutput& o = staged.emplace_back();
-            o.target = target;
-            o.staged = poisson::cli::make_staging_path(target, tag);
-            o.guard.path = o.staged;
-            write(o.staged);
-        };
-
-        stage_output(*out_file, "out", [&](const fs::path& p) { poisson::io::write_mesh_properties(p, out_mesh); });
-        if (parents_out_file) {
-            stage_output(*parents_out_file, "parents", [&](const fs::path& p) {
+        poisson::cli::StagedOutputs staged;
+        staged.add(flags.at("--out"), "out", [&](const fs::path& p) { poisson::io::write_mesh_properties(p, out_mesh); });
+        if (flags.contains("--parents-out")) {
+            staged.add(flags.at("--parents-out"), "parents", [&](const fs::path& p) {
                 if (result.parents) poisson::io::write_parents(p, *result.parents);
                 else poisson::io::write_parents(p, poisson::amr::identity_parents(mesh));
             });
         }
-        if (state_out_file) {
-            stage_output(*state_out_file, "state",
-                         [&](const fs::path& p) { poisson::io::write_adaptation_state(p, session->state()); });
+        if (flags.contains("--state-out")) {
+            staged.add(flags.at("--state-out"), "state",
+                       [&](const fs::path& p) { poisson::io::write_adaptation_state(p, session->state()); });
         }
-        if (eta_out_file) {
-            const auto* eb = std::get_if<ErrorBasedExtras>(&result.extras);
+        const auto* eb = std::get_if<ErrorBasedExtras>(&result.extras);
+        if (flags.contains("--eta-out")) {
             const std::vector<double> empty_eta;
             const std::vector<double>& eta = eb ? eb->eta : empty_eta;
-            stage_output(*eta_out_file, "eta", [&](const fs::path& p) { poisson::io::write_error_indicators(p, eta); });
+            staged.add(flags.at("--eta-out"), "eta", [&](const fs::path& p) { poisson::io::write_error_indicators(p, eta); });
         }
-        if (marked_out_file) {
-            const auto* eb = std::get_if<ErrorBasedExtras>(&result.extras);
+        if (flags.contains("--marked-out")) {
             const std::vector<uint32_t> empty_marked;
             const std::vector<uint32_t>& marked = eb ? eb->marked : empty_marked;
-            stage_output(*marked_out_file, "marked",
-                         [&](const fs::path& p) { poisson::io::write_marked_elements(p, marked); });
+            staged.add(flags.at("--marked-out"), "marked",
+                       [&](const fs::path& p) { poisson::io::write_marked_elements(p, marked); });
         }
-        if (info_out_file) {
-            stage_output(*info_out_file, "info",
-                         [&](const fs::path& p) { poisson::io::write_info_json(p, result.status, result.info); });
+        if (flags.contains("--info-out")) {
+            staged.add(flags.at("--info-out"), "info",
+                       [&](const fs::path& p) { poisson::io::write_info_json(p, result.status, result.info); });
         }
-
-        for (StagedOutput& o : staged) {
-            fs::rename(o.staged, o.target);
-            o.guard.release();
-        }
+        staged.publish();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << "\n";
         return EXIT_FAILURE;
