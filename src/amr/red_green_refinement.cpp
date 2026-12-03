@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_set>
 
 using namespace amr_detail;
 
@@ -46,7 +47,7 @@ int edge_index(int i, int j) {
 }
 
 // The edges of the face opposite node d.
-Pattern face_edges(int d) {
+constexpr Pattern face_edges(int d) {
     Pattern p = 0;
     for (int e = 0; e < 6; ++e)
         if (tet_edges[e].first != d && tet_edges[e].second != d) p |= 1u << e;
@@ -54,14 +55,14 @@ Pattern face_edges(int d) {
 }
 
 // The face (opposite node) whose edges all of `p` lie on, if one exists.
-std::optional<int> common_face(Pattern p) {
+constexpr std::optional<int> common_face(Pattern p) {
     for (int d = 0; d < 4; ++d)
         if ((p & ~face_edges(d)) == 0) return d;
     return std::nullopt;
 }
 
 // Green closure exists for: one edge; two edges of one face; the three edges of one face.
-bool green_allowed(Pattern p) {
+constexpr bool green_allowed(Pattern p) {
     const int count = std::popcount(p);
     if (count == 0 || count == 1) return true;
     if (count == 2 || count == 3) return common_face(p).has_value();
@@ -77,8 +78,44 @@ RedGreenRefinement::RedGreenRefinement(Settings settings) : settings_(settings) 
         throw std::invalid_argument("RedGreenRefinement::Settings::max_new_nodes must be positive");
 }
 
+uint64_t RedGreenRefinement::minimum_mark_growth(const MeshProperties& mesh, uint32_t marked,
+                                               const RefinementHistory& history) const {
+    if (marked >= mesh.elements.size()) return 0;
+    if (!history.families.empty())
+        return marked < history.family.size() && !history.family[marked] ? 7 : 4;
+    if (mesh.neighbours.size() != mesh.elements.size()) return 7;
+    // Red produces eight children, and each face neighbour must split at least
+    // the three edges of the shared face, producing at least four children.
+    const auto face_neighbours = std::ranges::count_if(mesh.neighbours[marked], [&](uint32_t neighbour) {
+        return neighbour < mesh.elements.size();
+    });
+    return 7 + 3 * face_neighbours;
+}
+
 RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, std::span<const uint32_t> marked,
                                                    const RefinementHistory& history) const {
+    return std::move(*try_refine_marked(mesh, marked, history, std::numeric_limits<uint64_t>::max()));
+}
+
+std::optional<RefinementResult> RedGreenRefinement::try_refine_marked(
+    const MeshProperties& mesh, std::span<const uint32_t> marked, const RefinementHistory& history,
+    uint64_t max_elements) const {
+    const auto room = max_elements - mesh.elements.size();
+    if (history.families.empty()) {
+        if (marked.size() > room / 7) return std::nullopt;
+    } else {
+        std::vector<char> counted(history.families.size());
+        uint64_t minimum_growth = 0;
+        for (auto k : marked) {
+            if (const auto family = history.family[k]) {
+                if (!counted[*family]) minimum_growth += 4;
+                counted[*family] = 1;
+            } else {
+                minimum_growth += 7;
+            }
+            if (minimum_growth > room) return std::nullopt;
+        }
+    }
     const std::string who = name() + " refiner";
     WorkMesh work(mesh, settings_.max_new_nodes, who);
     std::vector<WorkTet> tets = initial_tets(mesh);
@@ -103,6 +140,10 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
     std::vector<char> alive(tets.size(), 1), must_red(tets.size(), 0);
     std::vector<char> reopened(history.families.size(), 0);
     uint32_t reopened_count = 0, red_count = 0;
+    uint64_t live = tets.size();
+    uint64_t reopen_credit = 0;
+    for (const auto& members : members_of)
+        if (!members.empty()) reopen_credit += members.size() - 1;
 
     const auto split_pattern = [&](const WorkTet& t) {
         Pattern p = 0;
@@ -147,6 +188,9 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
         reopened[g] = 1;
         ++reopened_count;
         const auto& family = history.families[g];
+        const auto credit = members_of[g].size() - 1;
+        live -= credit;
+        reopen_credit -= credit;
         WorkTet parent;
         parent.node = family.parent;
         parent.material = tets[members_of[g].front()].material;
@@ -227,6 +271,9 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
         bool changed = false;
         for (std::size_t i = 0, n = tets.size(); i < n; ++i) {
             if (!alive[i] || !must_red[i]) continue;
+            live += 7;
+            // An unopened family could still temporarily reduce the live count.
+            if (live - reopen_credit > max_elements) return std::nullopt;
             alive[i] = 0;
             const WorkTet t = tets[i];
             const int32_t reopened_id = tet_reopened[i];
@@ -265,6 +312,7 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
     RefinementHistory new_history;
     std::map<int32_t, uint32_t> kept;   // input family -> its index in new_history
     uint32_t green_count = 0;
+    if (live > max_elements) return std::nullopt;
     for (std::size_t i = 0; i < tets.size(); ++i) {
         if (!alive[i]) continue;
         const WorkTet t = tets[i];
@@ -287,6 +335,8 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
 
         std::vector<ChildTemplate> children;
         const int count = std::popcount(p);
+        live += count;
+        if (live > max_elements) return std::nullopt;
         if (count == 1) {
             const auto [a, b] = tet_edges[std::countr_zero(p)];
             ChildTemplate first{vertex(0), vertex(1), vertex(2), vertex(3)};
@@ -366,4 +416,86 @@ RefinementResult RedGreenRefinement::refine_marked(const MeshProperties& mesh, s
     d["kept_green_families"] = static_cast<double>(kept.size());
     d["reopened_green_families"] = reopened_count;
     return result;
+}
+
+BudgetedRefinement RedGreenRefinement::fit_marked(
+    const MeshProperties& mesh, std::span<const uint32_t> marked, const RefinementHistory& history,
+    uint64_t max_elements) const {
+    if (!history.families.empty())
+        return Refiner::fit_marked(mesh, marked, history, max_elements);
+    if (max_elements - mesh.elements.size() < 7) return {};
+
+    // With no green history a pass only splits original edges. A green tet
+    // adds one child per split edge. An unsupported mask promotes it to red.
+    const VertexIncidence incidence(mesh);
+    constexpr Pattern red = 63;
+    std::vector<Pattern> patterns(mesh.elements.size());
+    std::vector<char> rejected(mesh.elements.size());
+    std::unordered_set<uint64_t> split;
+    std::vector<std::pair<uint32_t, Pattern>> changed;
+    std::vector<uint64_t> new_edges;
+    std::vector<uint32_t> selected;
+    const auto growth = [](Pattern p) { return p == red ? 7 : std::popcount(p); };
+    auto room = max_elements - mesh.elements.size();
+    const auto promote = [&](uint32_t tet) {
+        const auto& nodes = mesh.elements[tet].node;
+        for (const auto& [i, j] : tet_edges) {
+            const auto key = edge_key(nodes[i], nodes[j]);
+            if (split.insert(key).second) new_edges.push_back(key);
+        }
+    };
+    for (auto mark : marked) {
+        if (patterns[mark] == red) continue;
+        if (static_cast<uint64_t>(7 - growth(patterns[mark])) > room) {
+            rejected[mark] = 1;
+            continue;
+        }
+
+        changed.clear();
+        new_edges.clear();
+        promote(mark);
+        uint64_t needed = 0;
+        for (std::size_t pos = 0; pos < new_edges.size() && needed <= room; ++pos) {
+            const auto key = new_edges[pos];
+            const auto a = static_cast<uint32_t>(key >> 32), b = static_cast<uint32_t>(key);
+            visit_edge_fan(incidence, mesh.elements, key, [&](uint32_t tet) {
+                const auto before = patterns[tet];
+                if (before == red) return true;
+                const auto& nodes = mesh.elements[tet].node;
+                const auto other = std::ranges::find(nodes, b);
+                const auto first = std::ranges::find(nodes, a);
+                Pattern after = before | (1u << edge_index(first - nodes.begin(), other - nodes.begin()));
+                if (!green_allowed(after)) {
+                    // This promotion would repeat a closure already shown to
+                    // exceed the cap with a subset of the accepted marks.
+                    if (rejected[tet]) {
+                        needed = room + 1;
+                        return false;
+                    }
+                    after = red;
+                    promote(tet);
+                }
+                changed.emplace_back(tet, before);
+                patterns[tet] = after;
+                needed += growth(after) - growth(before);
+                return needed <= room;
+            });
+        }
+        if (needed <= room) {
+            room -= needed;
+            selected.push_back(mark);
+            if (room == 0) break;
+        } else {
+            rejected[mark] = 1;
+            for (auto it = changed.rbegin(); it != changed.rend(); ++it) patterns[it->first] = it->second;
+            for (auto key : new_edges) split.erase(key);
+        }
+    }
+    if (selected.empty()) return {};
+    std::ranges::sort(selected);
+    auto step = try_refine_marked(mesh, selected, history, max_elements);
+    if (!step || step->mesh.elements.size() != max_elements - room)
+        throw std::logic_error("Red-green closure count did not match its split patterns");
+    step->info.marked = static_cast<uint32_t>(selected.size());
+    return {.step = std::move(step), .trials = 1};
 }

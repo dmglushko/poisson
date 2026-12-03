@@ -217,6 +217,21 @@ the next refinement has to know which tets are green and what their parent was. 
 `Refiner::refine` caller passes the previous result's history back with its mesh;
 `ErrorBasedAdapter` keeps it in its `State`.
 
+`Refiner::refine_up_to` applies a hard tet cap to the conforming output. It tries the full
+batch first, then considers marks in the caller's order. Longest-edge bisection may split
+prerequisite edges whose whole fan fits. Red-green refinement counts the closure for
+each candidate by its edge masks, and uses a bounded search over batches when green
+history must be reopened. The result reports whether the full batch fit and how many
+full closure trials ran.
+
+The refiners use vertex-to-tet incidence to visit the fans of marked edges. When rebuilding
+neighbours they group faces by the smallest vertex index before sorting within each group.
+
+`ErrorBasedAdapter` uses this path when `max_elements` is set. It reports `limit_reached`
+when the input is at or above the cap or when no conforming step fits, unless the estimate
+at the cap already meets a configured tolerance. `estimate_at_limit` controls whether
+estimation runs at or above the cap. A partial fitting step reports `adapted`.
+
 ## Tests
 
 `tests/test_estimators.cpp`, `test_marking.cpp`, `test_refiners.cpp`, `test_adapter.cpp`,

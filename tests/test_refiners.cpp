@@ -266,6 +266,35 @@ void test_single_tet() {
     CHECK(rg.info.details.at("red") == 1);
 }
 
+void test_budget_with_tagged_faces() {
+    auto mesh = cube_mesh(1);
+    add_tagged_faces(mesh, 0.0);
+    const auto isolated = static_cast<uint32_t>(mesh.elements.size());
+    const auto first_node = static_cast<uint32_t>(mesh.nodes.size());
+    mesh.nodes.insert(mesh.nodes.end(), {{2, 0, 0}, {3, 0, 0}, {2, 1, 0}, {2, 0, 1}});
+    mesh.elements.push_back({{first_node, first_node + 1, first_node + 2, first_node + 3}, 0});
+    mesh.neighbours.push_back(MeshProperties::no_neighbours);
+    mesh.tagged_faces.push_back({{first_node, first_node + 2, first_node + 1}, MeshProperties::SurfaceTag::Mirror});
+    const std::vector<uint32_t> marks{0, isolated, 0};
+    const std::vector<uint32_t> cheap_mark{isolated};
+    const LongestEdgeBisection bisection;
+    const RedGreenRefinement red_green;
+    CHECK(bisection.minimum_mark_growth(mesh, 0, {}) == 6);
+    for (const Refiner* refiner : std::array<const Refiner*, 2>{&bisection, &red_green}) {
+        const auto cap = refiner->refine(mesh, cheap_mark).mesh.elements.size();
+        const auto stalled = refiner->refine_up_to(mesh, std::span(marks).first(1), {}, cap);
+        CHECK(stalled.limited && !stalled.step);
+        const auto fitted = refiner->refine_up_to(mesh, marks, {}, cap);
+        CHECK(fitted.limited && fitted.step.has_value());
+        if (fitted.step) {
+            CHECK(fitted.step->mesh.elements.size() == cap);
+            CHECK(fitted.step->info.marked == 1);
+            CHECK(fitted.step->mesh.tagged_faces.size() > mesh.tagged_faces.size());
+            check_refined(mesh, *fitted.step, cheap_mark);
+        }
+    }
+}
+
 // Refine around a point for several cycles; check every mesh and how the shapes hold up.
 void cycles(const Refiner& refiner, int count, bool jitter) {
     using Bc = MeshProperties::BoundaryCondition;
@@ -356,6 +385,11 @@ void test_red_green_history() {
     const RefinementResult r2 = refiner.refine(r1.mesh, second, r1.history);
     CHECK(r2.info.details.at("reopened_green_families") >= 1);
     check_refined(r1.mesh, r2, second);
+    const auto rejected = refiner.refine_up_to(r1.mesh, second, r1.history, r2.mesh.elements.size() - 1);
+    CHECK(rejected.limited && !rejected.step);
+    const auto accepted = refiner.refine_up_to(r1.mesh, second, r1.history, r2.mesh.elements.size());
+    CHECK(!accepted.limited && accepted.step.has_value());
+    if (accepted.step) check_refined(r1.mesh, *accepted.step, second);
     // Nothing marked: the same mesh and history.
     const RefinementResult r3 = refiner.refine(r2.mesh, {}, r2.history);
     CHECK(r3.mesh.elements.size() == r2.mesh.elements.size());
@@ -411,6 +445,7 @@ void test_bad_input() {
 
 int main() {
     test_single_tet();
+    test_budget_with_tagged_faces();
     cycles(LongestEdgeBisection(), 14, false);
     cycles(RedGreenRefinement(), 6, false);
     cycles(LongestEdgeBisection(), 14, true);

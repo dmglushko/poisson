@@ -6,6 +6,7 @@
 #include "amr/refiner.h"
 #include "mesh_properties.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -36,7 +37,7 @@ struct WorkTet {
     std::array<uint32_t, 4> node;
     // Per face (opposite node i): the input boundary element it lies in, or no_tag.
     std::array<int32_t, 4> face_tag;
-    // Per face: the input tagged face (MeshProperties::tagged_faces) it lies in, or no_tag.
+    // Per face: the input tagged face it lies in, or no_tag.
     std::array<int32_t, 4> surface_tag;
     uint16_t material;
     uint32_t ancestor;                            // the input tet that contains it
@@ -44,6 +45,39 @@ struct WorkTet {
 
 inline uint64_t edge_key(uint32_t a, uint32_t b) {
     return a < b ? (uint64_t{a} << 32) | b : (uint64_t{b} << 32) | a;
+}
+
+// Vertex-to-tet incidence for an immutable pass. An edge fan is the tets
+// incident to one endpoint that also contain the other endpoint.
+class VertexIncidence {
+public:
+    explicit VertexIncidence(const MeshProperties&);
+    VertexIncidence(std::span<const WorkTet>, std::size_t nodes);
+    std::span<const uint32_t> at(uint32_t node) const {
+        return std::span<const uint32_t>(tets_).subspan(offsets_[node], offsets_[node + 1] - offsets_[node]);
+    }
+
+private:
+    template<class Tet>
+    VertexIncidence(std::size_t nodes, std::span<const Tet>);
+    std::vector<std::size_t> offsets_;
+    std::vector<uint32_t> tets_;
+};
+
+// Visit tets sharing both endpoints. The visitor can stop by returning false.
+template<class Tets, class Visit>
+void visit_edge_fan(const VertexIncidence& incidence, const Tets& elements, uint64_t key, Visit visit) {
+    const auto a = static_cast<uint32_t>(key >> 32), b = static_cast<uint32_t>(key);
+    auto tets = incidence.at(a);
+    auto other = b;
+    if (const auto from_b = incidence.at(b); from_b.size() < tets.size()) {
+        tets = from_b;
+        other = a;
+    }
+    for (auto k : tets) {
+        const auto& nodes = elements[k].node;
+        if (std::ranges::find(nodes, other) != nodes.end() && !visit(k)) break;
+    }
 }
 
 class WorkMesh {
@@ -86,9 +120,8 @@ std::vector<WorkTet> initial_tets(const MeshProperties& input);
 double volume6(const std::vector<std::array<double, 3>>& nodes, const std::array<uint32_t, 4>& n);
 
 // The refined mesh, its parents, the boundary elements from the face tags and the tagged
-// faces from the surface tags. The history
-// is left to the caller.
-RefinementResult output(const WorkMesh& work, const std::vector<WorkTet>& tets);
+// faces from the surface tags. The history is left to the caller.
+RefinementResult output(WorkMesh& work, const std::vector<WorkTet>& tets);
 
 // Fills mesh.neighbours from the faces (as the Importer does).
 void build_neighbours(MeshProperties& mesh);

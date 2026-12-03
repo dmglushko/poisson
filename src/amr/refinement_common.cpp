@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace amr_detail {
 
@@ -30,6 +32,23 @@ Key face_nodes(const std::array<uint32_t, 4>& n, int opposite) {
 }
 
 } // namespace
+
+template<class Tet>
+VertexIncidence::VertexIncidence(std::size_t nodes, std::span<const Tet> elements)
+    : offsets_(nodes + 1), tets_(4 * elements.size()) {
+    for (const auto& tet : elements)
+        for (auto node : tet.node) ++offsets_[node + 1];
+    std::partial_sum(offsets_.begin(), offsets_.end(), offsets_.begin());
+    auto cursor = offsets_;
+    for (uint32_t k = 0; k < elements.size(); ++k)
+        for (auto node : elements[k].node) tets_[cursor[node]++] = k;
+}
+
+VertexIncidence::VertexIncidence(const MeshProperties& mesh)
+    : VertexIncidence(mesh.nodes.size(), std::span(mesh.elements)) {}
+
+VertexIncidence::VertexIncidence(std::span<const WorkTet> tets, std::size_t nodes)
+    : VertexIncidence(nodes, tets) {}
 
 WorkMesh::WorkMesh(const MeshProperties& input_mesh, uint64_t max_new_nodes, std::string who)
     : input(input_mesh), nodes(input_mesh.nodes), max_new_nodes_(max_new_nodes), who_(std::move(who)) {
@@ -106,10 +125,14 @@ namespace {
 
 // (sorted nodes, index) of every triangle, sorted, for find_face.
 template <class Triangle>
-std::vector<std::pair<Key, int32_t>> face_index(const std::vector<Triangle>& triangles) {
+std::vector<std::pair<Key, int32_t>> face_index(const std::vector<Triangle>& triangles,
+                                               std::vector<char>& tagged_node) {
     std::vector<std::pair<Key, int32_t>> index;
     index.reserve(triangles.size());
-    for (std::size_t b = 0; b < triangles.size(); ++b) index.emplace_back(sorted(triangles[b].node), static_cast<int32_t>(b));
+    for (std::size_t b = 0; b < triangles.size(); ++b) {
+        for (auto node : triangles[b].node) tagged_node[node] = 1;
+        index.emplace_back(sorted(triangles[b].node), static_cast<int32_t>(b));
+    }
     std::sort(index.begin(), index.end());
     return index;
 }
@@ -132,8 +155,9 @@ Key orient_like(const MeshProperties& input, const Key& original, const std::vec
 } // namespace
 
 std::vector<WorkTet> initial_tets(const MeshProperties& input) {
-    const auto boundary = face_index(input.boundary_elements);
-    const auto surfaces = face_index(input.tagged_faces);
+    std::vector<char> tagged_node(input.nodes.size());
+    const auto boundary = face_index(input.boundary_elements, tagged_node);
+    const auto surfaces = face_index(input.tagged_faces, tagged_node);
 
     std::vector<WorkTet> tets(input.elements.size());
     for (uint32_t k = 0; k < input.elements.size(); ++k) {
@@ -141,8 +165,12 @@ std::vector<WorkTet> initial_tets(const MeshProperties& input) {
         t.node = input.elements[k].node;
         t.material = input.elements[k].material;
         t.ancestor = k;
+        t.face_tag.fill(no_tag);
+        t.surface_tag.fill(no_tag);
         for (int i = 0; i < 4; ++i) {
-            const Key key = sorted(face_nodes(t.node, i));
+            const auto face = face_nodes(t.node, i);
+            if (!tagged_node[face[0]] || !tagged_node[face[1]] || !tagged_node[face[2]]) continue;
+            const Key key = sorted(face);
             t.face_tag[i] = find_face(boundary, key);
             t.surface_tag[i] = find_face(surfaces, key);
         }
@@ -150,11 +178,11 @@ std::vector<WorkTet> initial_tets(const MeshProperties& input) {
     return tets;
 }
 
-RefinementResult output(const WorkMesh& work, const std::vector<WorkTet>& tets) {
+RefinementResult output(WorkMesh& work, const std::vector<WorkTet>& tets) {
     const MeshProperties& input = work.input;
     RefinementResult result;
     MeshProperties& mesh = result.mesh;
-    mesh.nodes = work.nodes;
+    mesh.nodes = std::move(work.nodes);
     mesh.elements.reserve(tets.size());
     result.parents.elements.reserve(tets.size());
 
@@ -199,27 +227,43 @@ RefinementResult output(const WorkMesh& work, const std::vector<WorkTet>& tets) 
     mesh.charges = input.charges;
     mesh.screened = input.screened;
     build_neighbours(mesh);
-    result.parents.nodes = work.node_parents;
+    result.parents.nodes = std::move(work.node_parents);
     return result;
 }
 
 void build_neighbours(MeshProperties& mesh) {
     struct TetFace {
-        Key      key;
-        uint32_t element;
-        uint8_t  local;
+        std::array<uint32_t, 2> key;
+        uint64_t face;  // 4 * element + local face
     };
-    std::vector<TetFace> all;
-    all.reserve(4 * mesh.elements.size());
-    for (uint32_t k = 0; k < mesh.elements.size(); ++k)
-        for (uint8_t i = 0; i < 4; ++i) all.push_back({sorted(face_nodes(mesh.elements[k].node, i)), k, i});
-    std::sort(all.begin(), all.end(), [](const TetFace& a, const TetFace& b) { return a.key < b.key; });
-    mesh.neighbours.assign(mesh.elements.size(), MeshProperties::no_neighbours);
-    for (std::size_t i = 1; i < all.size(); ++i)
-        if (all[i].key == all[i - 1].key) {
-            mesh.neighbours[all[i].element][all[i].local] = all[i - 1].element;
-            mesh.neighbours[all[i - 1].element][all[i - 1].local] = all[i].element;
+    // Bucket by the smallest node ID so each sort uses only the other two IDs.
+    std::vector<std::size_t> offsets(mesh.nodes.size() + 1);
+    for (const auto& tet : mesh.elements) {
+        const auto min = std::ranges::min_element(tet.node);
+        const auto face = face_nodes(tet.node, static_cast<int>(min - tet.node.begin()));
+        offsets[*min + 1] += 3;
+        ++offsets[*std::ranges::min_element(face) + 1];
+    }
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    auto cursor = offsets;
+    std::vector<TetFace> all(offsets.back());
+    for (uint32_t k = 0; k < mesh.elements.size(); ++k) {
+        for (uint8_t i = 0; i < 4; ++i) {
+            const auto key = sorted(face_nodes(mesh.elements[k].node, i));
+            all[cursor[key[0]]++] = {{key[1], key[2]}, 4 * uint64_t{k} + i};
         }
+    }
+    mesh.neighbours.assign(mesh.elements.size(), MeshProperties::no_neighbours);
+    for (std::size_t node = 0; node < mesh.nodes.size(); ++node) {
+        auto faces = std::span<TetFace>(all).subspan(offsets[node], offsets[node + 1] - offsets[node]);
+        std::ranges::sort(faces, {}, &TetFace::key);
+        for (std::size_t i = 1; i < faces.size(); ++i) {
+            if (faces[i].key != faces[i - 1].key) continue;
+            const auto a = faces[i - 1].face, b = faces[i].face;
+            mesh.neighbours[a / 4][a % 4] = static_cast<uint32_t>(b / 4);
+            mesh.neighbours[b / 4][b % 4] = static_cast<uint32_t>(a / 4);
+        }
+    }
 }
 
 } // namespace amr_detail

@@ -38,17 +38,14 @@ public:
         std::optional<double>   absolute_tolerance = std::nullopt;   // finite and > 0
         std::optional<double>   relative_tolerance = std::nullopt;   // in (0, 1)
 
-        // Input-mesh stopping threshold: stop with AdaptationStatus::limit_reached when
-        // mesh.elements.size() > *max_elements. Equality still permits one refinement step,
-        // and the returned mesh can exceed *max_elements by that step's refinement and
-        // conformity-closure cost.
+        // Hard limit on the output after conformity closure. An input at or above the
+        // limit can be estimated but has no room to refine.
         std::optional<uint64_t> max_elements = std::nullopt;         // > 0
 
-        // Controls what happens when mesh.elements.size() > *max_elements:
+        // Controls what happens when mesh.elements.size() >= *max_elements:
         //   true  (default): run the estimator first so the estimate stage is reported in info.stages
         //                    (and check convergence), then stop without marking or refining.
-        //   false:           stop immediately before estimation (useful for expensive
-        //                    estimators such as goal-oriented / adjoint DWR).
+        //   false:           stop immediately before estimation.
         bool                    estimate_at_limit = true;
     };
 

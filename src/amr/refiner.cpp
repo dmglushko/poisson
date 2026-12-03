@@ -4,11 +4,23 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <stdexcept>
+#include <utility>
 
-RefinementResult Refiner::refine(const MeshProperties& mesh, std::span<const uint32_t> marked,
-                                 const RefinementHistory& history) const {
-    const auto start = std::chrono::steady_clock::now();
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void sort_marks(std::vector<uint32_t>& marked) {
+    std::ranges::sort(marked);
+    marked.erase(std::unique(marked.begin(), marked.end()), marked.end());
+}
+
+} // namespace
+
+void Refiner::validate(const MeshProperties& mesh, std::span<const uint32_t> marked,
+                       const RefinementHistory& history) const {
     const std::string who = name() + " refiner";
 
     for (std::size_t k = 0; k < mesh.elements.size(); ++k) {
@@ -61,10 +73,14 @@ RefinementResult Refiner::refine(const MeshProperties& mesh, std::span<const uin
                 if (m && *m >= mesh.nodes.size()) throw std::invalid_argument(who + ": the history names a node out of range");
         }
     }
+}
 
+RefinementResult Refiner::refine(const MeshProperties& mesh, std::span<const uint32_t> marked,
+                                 const RefinementHistory& history) const {
+    const auto start = Clock::now();
+    validate(mesh, marked, history);
     std::vector<uint32_t> sorted(marked.begin(), marked.end());
-    std::sort(sorted.begin(), sorted.end());
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    sort_marks(sorted);
 
     RefinementResult result;
     if (sorted.empty()) {
@@ -78,6 +94,12 @@ RefinementResult Refiner::refine(const MeshProperties& mesh, std::span<const uin
         result = refine_marked(mesh, sorted, history);
     }
 
+    summarize(mesh, sorted.size(), result);
+    result.info.time = std::chrono::duration<double>(Clock::now() - start).count();
+    return result;
+}
+
+void Refiner::summarize(const MeshProperties& mesh, std::size_t marks, RefinementResult& result) const {
     // Input tets that were subdivided: those that are not the only descendant of themselves.
     std::vector<uint32_t> descendants(mesh.elements.size(), 0);
     for (uint32_t parent : result.parents.elements) ++descendants[parent];
@@ -86,12 +108,94 @@ RefinementResult Refiner::refine(const MeshProperties& mesh, std::span<const uin
         if (d != 1) ++refined;
 
     result.info.refiner = name();
-    result.info.marked = static_cast<uint32_t>(sorted.size());
+    result.info.marked = static_cast<uint32_t>(marks);
     result.info.refined_elements = refined;
     result.info.elements_before = static_cast<uint32_t>(mesh.elements.size());
     result.info.elements_after = static_cast<uint32_t>(result.mesh.elements.size());
     result.info.nodes_before = static_cast<uint32_t>(mesh.nodes.size());
     result.info.nodes_after = static_cast<uint32_t>(result.mesh.nodes.size());
-    result.info.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+BudgetedRefinement Refiner::refine_up_to(const MeshProperties& mesh, std::span<const uint32_t> marked,
+                                        const RefinementHistory& history, uint64_t max_elements) const {
+    const auto start = Clock::now();
+    validate(mesh, marked, history);
+    if (marked.empty()) return {};
+    if (mesh.elements.size() >= max_elements) return {.step = {}, .limited = true};
+
+    std::vector<uint32_t> sorted(marked.begin(), marked.end());
+    sort_marks(sorted);
+    BudgetedRefinement result{.step = try_refine_marked(mesh, sorted, history, max_elements), .trials = 1};
+    if (!result.step) {
+        std::vector<uint32_t> unique;
+        if (sorted.size() != marked.size()) {
+            std::vector<char> seen(mesh.elements.size());
+            unique.reserve(sorted.size());
+            for (auto k : marked)
+                if (!std::exchange(seen[k], 1)) unique.push_back(k);
+            marked = unique;
+        }
+        result = fit_marked(mesh, marked, history, max_elements);
+        result.limited = true;
+        ++result.trials;
+    } else {
+        result.step->info.marked = static_cast<uint32_t>(sorted.size());
+    }
+    if (result.step) {
+        if (result.step->mesh.elements.size() > max_elements)
+            throw std::logic_error("Budgeted refinement returned a mesh over its element cap");
+        summarize(mesh, result.step->info.marked, *result.step);
+        result.step->info.time = std::chrono::duration<double>(Clock::now() - start).count();
+    }
+    return result;
+}
+
+std::optional<RefinementResult> Refiner::try_refine_marked(const MeshProperties& mesh,
+                                                         std::span<const uint32_t> marked,
+                                                         const RefinementHistory& history, uint64_t max_elements) const {
+    auto step = refine_marked(mesh, marked, history);
+    if (step.mesh.elements.size() > max_elements) return std::nullopt;
+    return step;
+}
+
+BudgetedRefinement Refiner::fit_marked(const MeshProperties& mesh, std::span<const uint32_t> marked,
+                                      const RefinementHistory& history, uint64_t max_elements) const {
+    std::vector<uint32_t> eligible;
+    const auto room = max_elements - mesh.elements.size();
+    for (auto k : marked)
+        if (minimum_mark_growth(mesh, k, history) <= room) eligible.push_back(k);
+
+    BudgetedRefinement result;
+    // History can make closure expensive and the count can jump in large increments.
+    // Bound the search over a pass, keeping the largest feasible result seen.
+    constexpr uint64_t trial_limit = 24;
+    const auto probe = [&](std::span<const uint32_t> batch) {
+        std::vector<uint32_t> sorted(batch.begin(), batch.end());
+        sort_marks(sorted);
+        ++result.trials;
+        auto step = try_refine_marked(mesh, sorted, history, max_elements);
+        if (!step) return false;
+        if (!result.step || step->mesh.elements.size() > result.step->mesh.elements.size()) {
+            step->info.marked = static_cast<uint32_t>(sorted.size());
+            result.step = std::move(step);
+        }
+        return true;
+    };
+    auto remaining = std::span<const uint32_t>(eligible);
+    while (!remaining.empty() && result.trials < trial_limit) {
+        std::size_t low = 0;
+        std::size_t high = remaining.size();
+        while (low < high && result.trials < trial_limit) {
+            const auto count = std::midpoint(high, low);
+            if (probe(remaining.first(count))) {
+                low = count;
+                if (result.step->mesh.elements.size() == max_elements) return result;
+            } else {
+                high = count - 1;
+            }
+        }
+        if (low != 0) break;
+        remaining = remaining.subspan(1);
+    }
     return result;
 }

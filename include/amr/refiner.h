@@ -70,6 +70,12 @@ struct RefinementResult {
     Info              info;
 };
 
+struct BudgetedRefinement {
+    std::optional<RefinementResult> step;  // accepted conforming refinement, if any
+    bool limited = false;                 // the full batch could not be accepted
+    uint64_t trials = 0;                   // full closure attempts, including rejected batches
+};
+
 // The common interface of the refiners. Each refiner has its own Settings, given to its
 // constructor and checked there (std::invalid_argument).
 //
@@ -80,6 +86,12 @@ public:
     virtual ~Refiner() = default;
     virtual std::string name() const = 0;
 
+    // Lower bound on net tet growth for a batch containing this mark. Zero leaves
+    // the mark eligible when the refiner has no tighter bound for this mesh and history.
+    virtual uint64_t minimum_mark_growth(const MeshProperties&, uint32_t, const RefinementHistory&) const {
+        return 0;
+    }
+
     // Refines the marked tets (indices into mesh.elements, any order, repetitions allowed)
     // once, and others as needed for conformity; what "refined" means is the refiner's
     // rule. Nothing marked returns the mesh unchanged. Throws std::invalid_argument for a
@@ -89,9 +101,25 @@ public:
     RefinementResult refine(const MeshProperties& mesh, std::span<const uint32_t> marked,
                             const RefinementHistory& history = {}) const;
 
+    // Try the full batch, then select closure work within the hard element cap.
+    // The fallback considers marks in priority order and may split prerequisite
+    // edges so that later passes can finish their original marks.
+    BudgetedRefinement refine_up_to(const MeshProperties& mesh, std::span<const uint32_t> marked,
+                                    const RefinementHistory& history, uint64_t max_elements) const;
+
 private:
+    void validate(const MeshProperties&, std::span<const uint32_t>, const RefinementHistory&) const;
+    void summarize(const MeshProperties&, std::size_t marks, RefinementResult&) const;
+
     // Called by refine() with a checked input and at least one marked tet (sorted, unique).
     // Returns the mesh, parents and history, and may add metrics and warnings.
     virtual RefinementResult refine_marked(const MeshProperties& mesh, std::span<const uint32_t> marked,
                                            const RefinementHistory& history) const = 0;
+
+    virtual std::optional<RefinementResult> try_refine_marked(const MeshProperties&, std::span<const uint32_t>,
+                                                              const RefinementHistory&, uint64_t max_elements) const;
+
+protected:
+    virtual BudgetedRefinement fit_marked(const MeshProperties&, std::span<const uint32_t>,
+                                          const RefinementHistory&, uint64_t max_elements) const;
 };

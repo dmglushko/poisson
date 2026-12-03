@@ -138,13 +138,20 @@ void test_max_elements_limit() {
     CHECK(!estimated_total(r2).has_value());
     CHECK(r2.info.stages.empty());
 
-    // Exactly at max_elements (not strictly greater) still adapts once.
+    // At max_elements, the estimator can still run before refinement stops.
     const ErrorBasedAdapter at_limit(std::make_shared<KellyEstimator>(), std::make_shared<DorflerMarking>(),
                                      std::make_shared<LongestEdgeBisection>(),
                                      ErrorBasedAdapter::Settings{.max_elements = mesh.elements.size()});
     const AdaptationResult r3 = at_limit.start()->adapt(mesh, input);
-    CHECK(r3.status == AdaptationStatus::adapted);
-    CHECK(r3.mesh.has_value() && r3.mesh->elements.size() > mesh.elements.size());
+    CHECK(r3.status == AdaptationStatus::limit_reached);
+    CHECK(!r3.mesh.has_value());
+    CHECK(estimated_total(r3).has_value());
+
+    const ErrorBasedAdapter below_limit(std::make_shared<KellyEstimator>(), std::make_shared<DorflerMarking>(),
+                                        std::make_shared<LongestEdgeBisection>(), {.max_elements = 55});
+    const auto r4 = below_limit.start()->adapt(mesh, input);
+    CHECK(r4.status == AdaptationStatus::adapted);
+    CHECK(r4.mesh && r4.mesh->elements.size() <= 55);
 }
 
 void test_unchanged_and_driver_placeholder() {

@@ -81,7 +81,9 @@ ErrorBasedAdapter::Session::Session(const ErrorBasedAdapter& adapter, State init
 
 AdaptationResult ErrorBasedAdapter::Session::adapt_step(const MeshProperties& mesh, const RefinementInput& input) {
     AdaptationResult result;
-    const bool over_limit = settings_.max_elements && mesh.elements.size() > *settings_.max_elements;
+    const bool over_limit = settings_.max_elements && mesh.elements.size() >= *settings_.max_elements;
+    if (over_limit && mesh.elements.size() > *settings_.max_elements)
+        result.info.warnings.emplace_back("Input already exceeds the element cap");
     if (over_limit && !settings_.estimate_at_limit) {
         result.status = AdaptationStatus::limit_reached;
         return result;
@@ -139,7 +141,30 @@ AdaptationResult ErrorBasedAdapter::Session::adapt_step(const MeshProperties& me
     }
 
     // 3. Refine
-    RefinementResult refined = refiner_->refine(mesh, marked, state_.history);
+    RefinementResult refined;
+    if (settings_.max_elements) {
+        const auto refine_start = std::chrono::steady_clock::now();
+        auto fitted = refiner_->refine_up_to(mesh, marked, state_.history, *settings_.max_elements);
+        if (!fitted.step) {
+            result.info.stages.push_back(StageInfo{
+                .stage = "refine",
+                .method = refiner_->name(),
+                .time = std::chrono::duration<double>(std::chrono::steady_clock::now() - refine_start).count(),
+                .metrics = {{"closure_trials", static_cast<double>(fitted.trials)}},
+                .warnings = {"Element budget prevented conforming refinement"},
+            });
+            if (!est.all_excluded) state_.initial_error = baseline;
+            result.status = AdaptationStatus::limit_reached;
+            result.extras = ErrorBasedExtras{std::move(est.eta), std::move(marked)};
+            return result;
+        }
+        refined = std::move(*fitted.step);
+        refined.info.details["closure_trials"] = static_cast<double>(fitted.trials);
+        if (fitted.limited)
+            refined.info.warnings.emplace_back("Element budget prevented refinement of the full batch");
+    } else {
+        refined = refiner_->refine(mesh, marked, state_.history);
+    }
     result.info.stages.push_back(refine_stage(refined.info));
     state_.initial_error = baseline;
     state_.history = std::move(refined.history);

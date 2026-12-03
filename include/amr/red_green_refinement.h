@@ -44,9 +44,15 @@ public:
     explicit RedGreenRefinement(Settings settings);
     const Settings& settings() const { return settings_; }
     std::string name() const override { return "red_green"; }
+    uint64_t minimum_mark_growth(const MeshProperties& mesh, uint32_t marked,
+                                 const RefinementHistory& history) const override;
 
 private:
     RefinementResult refine_marked(const MeshProperties& mesh, std::span<const uint32_t> marked,
                                    const RefinementHistory& history) const override;
+    std::optional<RefinementResult> try_refine_marked(const MeshProperties&, std::span<const uint32_t>,
+                                                      const RefinementHistory&, uint64_t max_elements) const override;
+    BudgetedRefinement fit_marked(const MeshProperties&, std::span<const uint32_t>,
+                                  const RefinementHistory&, uint64_t max_elements) const override;
     Settings settings_;
 };
