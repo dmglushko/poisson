@@ -249,6 +249,20 @@ void test_other_data_classes(const fs::path& dir) {
     poisson::io::write_solver_result(sr_file, sr);
     const SolverResult sr_loaded = poisson::io::read_solver_result(sr_file);
     CHECK(sr_loaded.x == sr.x);
+    CHECK(sr_loaded.converged && sr_loaded.info.warnings.empty());
+    sr.converged = false;
+    poisson::io::write_solver_result(sr_file, sr);
+    CHECK(!poisson::io::read_solver_result(sr_file).converged);
+
+    const hid_t legacy = H5Fopen(sr_file.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    CHECK(legacy >= 0);
+    CHECK(H5Adelete(legacy, "converged") >= 0);
+    CHECK(H5Fclose(legacy) >= 0);
+    const auto old_result = poisson::io::read_solver_result(sr_file);
+    CHECK(old_result.x == sr.x && old_result.converged);
+    CHECK(old_result.info.warnings.size() == 1);
+    if (!old_result.info.warnings.empty())
+        CHECK(old_result.info.warnings.front().find("older artifact") != std::string::npos);
 
     // Empty FreeCharges / AssembledProblem / SolverResult
     poisson::io::write_free_charges(dir / "fc_empty.h5", {});

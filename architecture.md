@@ -228,6 +228,7 @@ struct SolverResult {
 
     std::vector<double> x;                      // one value per row of A
     Info                info;
+    bool                converged = true;       // x meets the solver tolerance
 };
 ```
 

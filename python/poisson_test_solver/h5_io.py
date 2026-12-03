@@ -6,6 +6,7 @@ import json
 import math
 import os
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,7 @@ class AssemblyInfo:
 @dataclass(frozen=True)
 class SolverResultData:
     x: np.ndarray                         # (M,) float64
+    converged: bool = True
 
 
 @dataclass(frozen=True)
@@ -589,18 +591,29 @@ def write_solver_result(path: Path | str, result: SolverResultData) -> None:
         with _open_deterministic_h5(tmp) as h5:
             _write_str_attr(h5, "schema", "SolverResult")
             h5.attrs.create("schema_version", np.uint32(SCHEMA_VERSION), dtype="<u4")
+            h5.attrs.create("converged", np.uint32(bool(result.converged)), dtype="<u4")
             _create_dataset(h5, "x", x_arr, "<f8")
 
     _atomic_write(Path(path), _write)
 
 
 def read_solver_result(path: Path | str) -> SolverResultData:
+    """Read the solution and its convergence flag. Warn and assume convergence for older files."""
     p = Path(path)
     with _open_readonly_h5(p) as h5:
         _verify_schema(h5, p, "SolverResult")
         x = _read_dataset(h5, p, "x", "<f8")
         _require_finite(p, "x", x)   # finite only: the field stage copies x, no arithmetic
-    return SolverResultData(x=x)
+        if "converged" in h5.attrs:
+            flag = _read_uint_attr(h5, p, "converged", "<u4")
+            if flag not in (0, 1):
+                raise RuntimeError(f"{p}: attribute 'converged' must be 0 or 1")
+            converged = bool(flag)
+        else:
+            warnings.warn(f"{p}: SolverResult has no 'converged' attribute (older artifact). Assuming convergence.",
+                          stacklevel=2)
+            converged = True
+    return SolverResultData(x=x, converged=converged)
 
 
 def write_nodal_field(path: Path | str, field_data: NodalFieldData) -> None:

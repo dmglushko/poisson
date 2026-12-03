@@ -320,6 +320,12 @@ class TestIOAndCoreHelpers(unittest.TestCase):
         subprocess.run([str(tool), "solver", str(self.tmp / "py_sr.h5"), str(self.tmp / "cpp_sr.h5")], check=True)
         sr_rt = read_solver_result(self.tmp / "cpp_sr.h5")
         np.testing.assert_array_equal(sr_rt.x, sr.x)
+        self.assertTrue(sr_rt.converged)
+        failed = SolverResultData(x=np.array([1.0]), converged=False)
+        write_solver_result(self.tmp / "py_sr_failed.h5", failed)
+        subprocess.run([str(tool), "solver", str(self.tmp / "py_sr_failed.h5"), str(self.tmp / "cpp_sr_failed.h5")],
+                       check=True)
+        self.assertFalse(read_solver_result(self.tmp / "cpp_sr_failed.h5").converged)
 
         # 5. NodalField Python -> C++ -> Python
         nf = NodalFieldData(
@@ -817,6 +823,12 @@ class TestIOAndCoreHelpers(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "non-finite"):
             read_solver_result(_mutate_h5(sr, self.tmp / "sr_inf.h5",
                                           lambda h5: _replace_dataset(h5, "x", np.array([1.0, -np.inf]))))
+        legacy = _mutate_h5(sr, self.tmp / "sr_legacy.h5", lambda h5: h5.attrs.__delitem__("converged"))
+        with self.assertWarnsRegex(UserWarning, "older artifact"):
+            self.assertTrue(read_solver_result(legacy).converged)
+        with self.assertRaisesRegex(RuntimeError, "must be 0 or 1"):
+            read_solver_result(_mutate_h5(legacy, self.tmp / "sr_flag.h5", lambda h5: h5.attrs.create(
+                "converged", np.uint32(2), dtype="<u4")))
         nf = self.tmp / "nf.h5"
         write_nodal_field(nf, NodalFieldData(
             u=np.zeros(3), point_source_position=np.zeros((1, 3)), point_source_value=np.ones(1),
@@ -855,6 +867,7 @@ class TestIOAndCoreHelpers(unittest.TestCase):
                     self.assertLess(info.residual, 1e-12)
                     self.assertEqual(info.residual, 0.0)
                     self.assertEqual(info.warnings, [])
+                    self.assertTrue(res.converged)
         # Nonzero magnitudes outside [1e-100, 1e100] (incl. subnormals) are rejected up front.
         for f in (1e-310, 5e-324, 1e170, -1e-101):
             with self.subTest(out_of_range=f), self.assertRaisesRegex(ValueError, r"\[1e-100, 1e100\]"):
@@ -870,15 +883,17 @@ class TestIOAndCoreHelpers(unittest.TestCase):
             res, info = solve_problem(one(1.0), method="amg", maxiter=1)
             self.assertEqual(float(res.x[0]), 1.0)
             self.assertEqual(info.warnings, [])
+            self.assertTrue(res.converged)
 
             # Genuine non-convergence still warns, judged by the true residual.
             n = 200
             A = sparse.diags([-np.ones(n - 1), 2.0 * np.ones(n), -np.ones(n - 1)], [-1, 0, 1], format="csc")
             hard = AssembledProblemData(A=A, f=np.ones(n), row=np.arange(n, dtype=np.uint32),
                                         known_node=np.zeros(0, dtype=np.uint32), known_value=np.zeros(0))
-            _, info = solve_problem(hard, method="amg", rtol=1e-30, maxiter=1)
+            res, info = solve_problem(hard, method="amg", rtol=1e-30, maxiter=1)
             self.assertEqual(len(info.warnings), 1)
             self.assertGreater(info.residual, 1e-30)
+            self.assertFalse(res.converged)
 
             # The caller's global RNG state is untouched by the seeded PyAMG setup.
             np.random.seed(1234)
@@ -890,6 +905,7 @@ class TestIOAndCoreHelpers(unittest.TestCase):
         zero, zinfo = solve_problem(one(0.0), method="direct")
         self.assertEqual(float(zero.x[0]), 0.0)
         self.assertEqual(zinfo.residual, 0.0)
+        self.assertTrue(zero.converged)
         with self.assertRaisesRegex(ValueError, "non-finite"):
             solve_problem(one(float("nan")))
         with self.assertRaisesRegex(ValueError, "maxiter must be an integer"):

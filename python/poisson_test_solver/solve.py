@@ -150,7 +150,8 @@ def solve_problem(
     # Judge convergence by the true residual of the returned x, not CG's exit code: SciPy
     # reports info == maxiter even when the last iteration converged, and its recursive
     # residual can drift from the true one.
-    if res > rtol:
+    converged = res <= rtol
+    if not converged:
         if chosen == "amg":
             warnings.append(
                 f"AMG-CG did not reach rtol={rtol:g} within {maxiter} iterations (final relative residual {res:.3e})"
@@ -159,7 +160,7 @@ def solve_problem(
             warnings.append(f"direct solve relative residual {res:.3e} exceeds rtol={rtol:g} (ill-conditioned A?)")
 
     elapsed = time.perf_counter() - t_start
-    return SolverResultData(x=x), SolverInfo(
+    return SolverResultData(x=x, converged=converged), SolverInfo(
         time=elapsed,
         iterations=iterations,
         residual=res,

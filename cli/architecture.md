@@ -166,6 +166,8 @@ finite `> 0`). The summary (`n_nodes`, `n_elements`, `mean_ratio_min/p05/median/
 - Python callers can use `poisson_runner.h5_schema` to identify an artifact by schema name
   and optionally version. It accepts NUL-padded fixed-length UTF-8 bytes and variable-length
   UTF-8 strings.
+- `SolverResult` stores `x` and a scalar uint32 `converged` attribute with values 0 or 1.
+  Readers of older results assume convergence and emit a warning when the attribute is absent.
 
 ## Adding a New Stage CLI (Teammate Recipe)
 

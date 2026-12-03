@@ -102,6 +102,10 @@ range (extreme combinations such as a huge volume times a huge source can leave 
 be finite: `field` copies it into `u` without arithmetic, so any `x` that `solve` returns is valid
 for `field`. Trapped-charge positions in `.cha` are float32.
 
+The solver sets `SolverResultData.converged` from the true relative residual of `x` and the
+requested tolerance. The HDF5 result stores the flag. Reading an older result without it
+emits a warning and assumes convergence.
+
 ## Comparator Tolerances
 
 `compare_assembled_problems(first, second, rtol=1e-10, atol=0.0)` is symmetric in its arguments

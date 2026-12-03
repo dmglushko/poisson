@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-// What the solver returns: the solution x of A x = f (output data) and how the run went (Info).
+// Solver outputs for A x = f and diagnostics for the run.
 struct SolverResult {
     struct Info {
         double   time = 0;                      // total, in seconds
@@ -15,4 +15,5 @@ struct SolverResult {
 
     std::vector<double> x;                      // one value per row of A
     Info                info;
+    bool                converged = true;       // x meets the solver tolerance
 };
