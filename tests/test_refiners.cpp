@@ -2,7 +2,10 @@
 // mesh of the same domain, with the boundary conditions, materials and parents right.
 
 #include "amr/longest_edge_bisection.h"
+#include "amr/node_sizes.h"
 #include "amr/red_green_refinement.h"
+#include "amr/refine_to_size.h"
+#include "common/tet_diameter.h"
 #include "test_support.h"
 
 #include <limits>
@@ -295,6 +298,60 @@ void test_budget_with_tagged_faces() {
     }
 }
 
+void test_refine_to_size() {
+    using namespace poisson::amr;
+    auto mesh = cube_mesh(1);
+    add_tagged_faces(mesh, 0.0);
+    const RedGreenRefinement refiner;
+    const auto marker = [](const MeshProperties& current, const Parents& parents) {
+        CHECK(parents.elements.size() == current.elements.size());
+        std::vector<uint32_t> marks;
+        for (uint32_t k = 0; k < current.elements.size(); ++k)
+            if (poisson::tet_diameter(current, k) > 0.65) marks.push_back(k);
+        return marks;
+    };
+    const auto no_pass = refine_to_size(mesh, refiner, {.max_passes = 0}, marker);
+    CHECK(no_pass.stop == SizeRefinementResult::Stop::pass_limit && !no_pass.mesh);
+    CHECK(no_pass.parents.elements == identity_parents(mesh).elements);
+    const auto at_cap = refine_to_size(mesh, refiner, {.max_elements = mesh.elements.size()}, marker);
+    CHECK(at_cap.stop == SizeRefinementResult::Stop::element_limit && !at_cap.mesh);
+
+    auto sized = refine_to_size(mesh, refiner, {}, marker);
+    CHECK(sized.stop == SizeRefinementResult::Stop::satisfied && sized.mesh.has_value());
+    CHECK(sized.info.passes > 1);
+    if (sized.mesh) {
+        CHECK(marker(*sized.mesh, sized.parents).empty());
+        const auto all_tets = identity_parents(mesh).elements;
+        RefinementResult refined;
+        refined.mesh = std::move(*sized.mesh);
+        refined.parents = std::move(sized.parents);
+        check_refined(mesh, refined, all_tets);
+    }
+
+    CHECK_THROWS(std::invalid_argument, refine_to_size(mesh, refiner, {.gradation = 1.0}, marker), "gradation");
+    CHECK_THROWS(std::invalid_argument, refine_to_size(mesh, refiner, {.max_elements = 0}, marker), "max_elements");
+    CHECK_THROWS(std::invalid_argument, refine_to_size(mesh, refiner, {}, {}), "mark_oversize");
+}
+
+void test_project_sizes_to_nodes() {
+    using poisson::amr::project_sizes_to_nodes;
+    auto mesh = cube_mesh(1);
+    mesh.nodes.push_back({5, 5, 5});
+    std::vector<double> targets(mesh.elements.size());
+    for (uint32_t k = 0; k < targets.size(); ++k) targets[k] = 1.0 + k;
+    const auto sizes = project_sizes_to_nodes(mesh, targets);
+    CHECK(sizes.size() == mesh.nodes.size());
+    for (uint32_t i = 0; i + 1 < mesh.nodes.size(); ++i) {
+        double expected = std::numeric_limits<double>::infinity();
+        for (uint32_t k = 0; k < mesh.elements.size(); ++k)
+            if (std::ranges::count(mesh.elements[k].node, i)) expected = std::min(expected, targets[k]);
+        CHECK(sizes[i] == expected);
+    }
+    CHECK(sizes.back() == targets.back());
+    CHECK(project_sizes_to_nodes(mesh, {}).back() == poisson::tet_diameter(mesh, 0));
+    CHECK_THROWS(std::invalid_argument, project_sizes_to_nodes(mesh, std::vector{1.0}), "sizes for");
+}
+
 // Refine around a point for several cycles; check every mesh and how the shapes hold up.
 void cycles(const Refiner& refiner, int count, bool jitter) {
     using Bc = MeshProperties::BoundaryCondition;
@@ -446,6 +503,8 @@ void test_bad_input() {
 int main() {
     test_single_tet();
     test_budget_with_tagged_faces();
+    test_refine_to_size();
+    test_project_sizes_to_nodes();
     cycles(LongestEdgeBisection(), 14, false);
     cycles(RedGreenRefinement(), 6, false);
     cycles(LongestEdgeBisection(), 14, true);

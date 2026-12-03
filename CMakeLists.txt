@@ -90,6 +90,8 @@ add_library(poisson_amr STATIC
     src/amr/refiner.cpp
     src/amr/longest_edge_bisection.cpp
     src/amr/red_green_refinement.cpp
+    src/amr/refine_to_size.cpp
+    src/amr/node_sizes.cpp
     src/amr/mesh_adapter.cpp
     src/amr/error_based_adapter.cpp
 )

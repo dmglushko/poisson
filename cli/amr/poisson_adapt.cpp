@@ -4,6 +4,7 @@
 #include "amr/marking.h"
 #include "amr/recovery_estimator.h"
 #include "amr/red_green_refinement.h"
+#include "amr/refine_to_size.h"
 #include "amr/residual_estimator.h"
 #include "amr/trajectory_estimator.h"
 #include "cli/common/cli_utils.h"
@@ -39,17 +40,6 @@ void print_usage(std::ostream& out) {
         << "cycle (red-green history and the base error of relative_tolerance); omit it for an\n"
         << "imported mesh. When the status is not 'adapted', --out is the input mesh and\n"
         << "--parents-out is the identity map, so the outputs always describe the mesh to continue with.\n";
-}
-
-// Parents of a mesh that was not changed: every tet and node is its own parent.
-Parents identity_parents(const MeshProperties& mesh) {
-    Parents parents;
-    parents.elements.resize(mesh.elements.size());
-    for (std::size_t j = 0; j < parents.elements.size(); ++j) parents.elements[j] = static_cast<uint32_t>(j);
-    parents.nodes.resize(mesh.nodes.size());
-    for (std::size_t i = 0; i < parents.nodes.size(); ++i)
-        parents.nodes[i] = {static_cast<uint32_t>(i), static_cast<uint32_t>(i)};
-    return parents;
 }
 
 // One output file, written to a sibling staging path and renamed into place only after
@@ -357,7 +347,8 @@ int main(int argc, char** argv) {
         stage_output(*out_file, "out", [&](const fs::path& p) { poisson::io::write_mesh_properties(p, out_mesh); });
         if (parents_out_file) {
             stage_output(*parents_out_file, "parents", [&](const fs::path& p) {
-                poisson::io::write_parents(p, result.parents ? *result.parents : identity_parents(mesh));
+                if (result.parents) poisson::io::write_parents(p, *result.parents);
+                else poisson::io::write_parents(p, poisson::amr::identity_parents(mesh));
             });
         }
         if (state_out_file) {

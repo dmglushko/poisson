@@ -232,6 +232,16 @@ when the input is at or above the cap or when no conforming step fits, unless th
 at the cap already meets a configured tolerance. `estimate_at_limit` controls whether
 estimation runs at or above the cap. A partial fitting step reports `adapted`.
 
+### Size-driven refinement
+
+`poisson::amr::refine_to_size` takes a mesh, a refiner, and a callback that marks oversized
+tets on each successive mesh. Optional gradation marks limit the diameter ratio between
+face neighbours. The loop ends when the marks are satisfied or the pass or tet cap is
+reached. Its parent map refers back to the original mesh, and it can carry red-green
+history between passes. `project_sizes_to_nodes` takes the minimum incident tet size at
+each node, using either supplied tet sizes or the current diameters. An unreferenced
+node gets the largest tet size, or zero on a mesh without tets.
+
 ## Tests
 
 `tests/test_estimators.cpp`, `test_marking.cpp`, `test_refiners.cpp`, `test_adapter.cpp`,
