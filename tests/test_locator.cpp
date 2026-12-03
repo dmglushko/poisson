@@ -626,6 +626,29 @@ double brute_dist_tet(const MeshProperties& mesh, uint32_t k, const Vec3& p) {
                                brute_dist2_triangle(p, p0, p2, p3), brute_dist2_triangle(p, p1, p2, p3)}));
 }
 
+void test_oversize_marker() {
+    const auto mesh = cube_mesh(8);
+    const MeshLocator locator(mesh);
+    MeshLocator::OversizeMarker marker(locator);
+    const auto target = [](double distance) { return 0.1 + 0.6 * distance; };
+    const Vec3 first{0.25, 0.5, 0.5}, second{0.65, 0.5, 0.5};
+    marker.mark(first, target);
+    const auto first_count = marker.marked().size();
+    marker.mark(first, target);
+    CHECK(marker.marked().size() == first_count);
+    marker.mark(second, target);
+    auto marked = marker.marked();
+    std::ranges::sort(marked);
+
+    std::vector<uint32_t> expected;
+    for (uint32_t k = 0; k < mesh.elements.size(); ++k) {
+        const double distance = std::min(brute_dist_tet(mesh, k, first), brute_dist_tet(mesh, k, second));
+        if (std::sqrt(3.0) / 8 > target(distance)) expected.push_back(k);
+    }
+    CHECK(first_count > 0 && first_count < expected.size());
+    CHECK(marked == expected);
+}
+
 // Range queries against brute force on a shuffled-order mesh, with radii large enough to
 // hit the subtree fast-accept and small enough to need the exact per-tet tests.
 void test_range_queries_brute_force() {
@@ -651,6 +674,13 @@ void test_range_queries_brute_force() {
         std::vector<uint32_t> unsorted = buffer;
         std::sort(unsorted.begin(), unsorted.end());
         CHECK(unsorted == sorted);
+
+        auto candidates = locator.query_sphere(c, r + 0.2);
+        const double padded_radius2 = locator.sphere_query_radius_squared(r);
+        std::erase_if(candidates, [&](uint32_t k) {
+            return locator.sphere_query_distance_squared(c, k) > padded_radius2;
+        });
+        CHECK(candidates == sorted);
 
         for (uint32_t k = 0; k < n; ++k) {
             const double d = brute_dist_tet(mesh, k, c);
@@ -985,6 +1015,7 @@ int main() {
     test_walk_along_segment();
     test_walk_along_segment_cavity();
     test_walk_bad_inputs();
+    test_oversize_marker();
     test_range_queries_brute_force();
     test_edge_grazes_and_wall_tolerance();
     test_robustness_and_edge_cases();

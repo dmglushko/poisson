@@ -1,4 +1,5 @@
 #include "common/mesh_locator.h"
+#include "common/tet_diameter.h"
 
 #include <algorithm>
 #include <cassert>
@@ -195,6 +196,18 @@ std::array<double, 4> face_values(const TetFaces& f, const Vec3& x) {
     std::array<double, 4> v{};
     for (int i = 0; i < 4; ++i) v[i] = dot(f.normal[i], sub(x, f.anchor[i]));
     return v;
+}
+
+double sphere_tet_face_distance_squared(const MeshProperties& mesh, const std::array<uint32_t, 4>& ids,
+                                         const Corners& c, const Vec3& center) {
+    const auto v = face_values(tet_faces(mesh.nodes, ids), center);
+    if (v[0] >= 0.0 && v[1] >= 0.0 && v[2] >= 0.0 && v[3] >= 0.0) return 0.0;
+
+    const Vec3 &p0 = *c.p[0], &p1 = *c.p[1], &p2 = *c.p[2], &p3 = *c.p[3];
+    return std::min({dist2_point_triangle(center, p0, p1, p2),
+                     dist2_point_triangle(center, p0, p1, p3),
+                     dist2_point_triangle(center, p0, p2, p3),
+                     dist2_point_triangle(center, p1, p2, p3)});
 }
 
 std::array<double, 4> normalized(const std::array<double, 4>& v, double total) {
@@ -648,27 +661,9 @@ std::vector<uint32_t> MeshLocator::query_sphere(const Vec3& center, double radiu
 
 void MeshLocator::query_sphere(const Vec3& center, double radius, std::vector<uint32_t>& out) const {
     if (!finite_vec(center)) throw std::invalid_argument("MeshLocator::query_sphere: center is not finite");
-    if (!(std::isfinite(radius) && radius >= 0.0))
-        throw std::invalid_argument("MeshLocator::query_sphere: radius must be finite and non-negative, got " +
-                                    std::to_string(radius));
+    const double eff_r2 = sphere_query_radius_squared(radius);
     out.clear();
-    if (nodes_.empty()) {
-        if (!std::isfinite(radius * radius))
-            throw std::invalid_argument("MeshLocator::query_sphere: radius is too large for squared-distance queries");
-        return;
-    }
-
-    // Small outward tolerance relative to the query radius and mesh coordinate scale so
-    // points lying directly on the sphere boundary are not missed.
-    const Aabb& root = nodes_[0].box;
-    double root_scale = 0.0;
-    for (int d = 0; d < 3; ++d)
-        root_scale = std::max(root_scale, std::max(root.hi[d] - root.lo[d],
-                                                   std::max(std::abs(root.lo[d]), std::abs(root.hi[d]))));
-    const double eff_r = radius + 1e-12 * std::max(radius, root_scale);
-    const double eff_r2 = eff_r * eff_r;
-    if (!std::isfinite(eff_r2))
-        throw std::invalid_argument("MeshLocator::query_sphere: radius is too large for squared-distance queries");
+    if (nodes_.empty()) return;
 
     uint32_t stack[64];
     int sp = 0;
@@ -687,24 +682,16 @@ void MeshLocator::query_sphere(const Vec3& center, double radius, std::vector<ui
                 const uint32_t k = order_[i];
                 const auto& ids = mesh_->elements[k].node;
                 const Corners c = corners(*mesh_, ids);
-                bool hit = dist2(*c.p[0], center) <= eff_r2 || dist2(*c.p[1], center) <= eff_r2 ||
-                           dist2(*c.p[2], center) <= eff_r2 || dist2(*c.p[3], center) <= eff_r2;
-                if (!hit) {
-                    Vec3 lo, hi;
-                    tet_box(c, lo, hi);
-                    if (dist2_point_box(center, lo, hi) > eff_r2) continue;
-                    const auto v = face_values(tet_faces(mesh_->nodes, ids), center);
-                    hit = v[0] >= 0.0 && v[1] >= 0.0 && v[2] >= 0.0 && v[3] >= 0.0;
+                if (dist2(*c.p[0], center) <= eff_r2 || dist2(*c.p[1], center) <= eff_r2 ||
+                    dist2(*c.p[2], center) <= eff_r2 || dist2(*c.p[3], center) <= eff_r2) {
+                    out.push_back(k);
+                    continue;
                 }
-                if (!hit) {
-                    const Vec3 &p0 = *c.p[0], &p1 = *c.p[1], &p2 = *c.p[2], &p3 = *c.p[3];
-                    const double d2 = std::min({dist2_point_triangle(center, p0, p1, p2),
-                                                dist2_point_triangle(center, p0, p1, p3),
-                                                dist2_point_triangle(center, p0, p2, p3),
-                                                dist2_point_triangle(center, p1, p2, p3)});
-                    hit = d2 <= eff_r2;
-                }
-                if (hit) out.push_back(k);
+                Vec3 lo, hi;
+                tet_box(c, lo, hi);
+                if (dist2_point_box(center, lo, hi) <= eff_r2 &&
+                    sphere_tet_face_distance_squared(*mesh_, ids, c, center) <= eff_r2)
+                    out.push_back(k);
             }
             continue;
         }
@@ -712,6 +699,42 @@ void MeshLocator::query_sphere(const Vec3& center, double radius, std::vector<ui
         if (dist2_point_box(center, nodes_[node.right].box.lo, nodes_[node.right].box.hi) <= eff_r2)
             stack[sp++] = node.right;
     }
+}
+
+double MeshLocator::sphere_query_radius_squared(double radius) const {
+    if (!(std::isfinite(radius) && radius >= 0.0))
+        throw std::invalid_argument("MeshLocator::query_sphere: radius must be finite and non-negative, got " +
+                                    std::to_string(radius));
+
+    // Small outward tolerance relative to the query radius and mesh coordinate scale so
+    // points lying directly on the sphere boundary are not missed.
+    double root_scale = 0.0;
+    if (!nodes_.empty()) {
+        const Aabb& root = nodes_[0].box;
+        for (int d = 0; d < 3; ++d)
+            root_scale = std::max(root_scale, std::max(root.hi[d] - root.lo[d],
+                                                       std::max(std::abs(root.lo[d]), std::abs(root.hi[d]))));
+    }
+    const double eff_r = nodes_.empty() ? radius : radius + 1e-12 * std::max(radius, root_scale);
+    const double eff_r2 = eff_r * eff_r;
+    if (!std::isfinite(eff_r2))
+        throw std::invalid_argument("MeshLocator::query_sphere: radius is too large for squared-distance queries");
+
+    return eff_r2;
+}
+
+double MeshLocator::sphere_query_distance_squared(const Vec3& center, uint32_t element) const {
+    if (!finite_vec(center)) throw std::invalid_argument("MeshLocator::sphere_query_distance_squared: center is not finite");
+    const auto& ids = mesh_->elements.at(element).node;
+    const Corners c = corners(*mesh_, ids);
+    const double vertex_dist2 = std::min({dist2(*c.p[0], center), dist2(*c.p[1], center),
+                                          dist2(*c.p[2], center), dist2(*c.p[3], center)});
+    Vec3 lo, hi;
+    tet_box(c, lo, hi);
+    const double face_dist2 = sphere_tet_face_distance_squared(*mesh_, ids, c, center);
+    // A non-finite triangle result cannot admit the tet through the face test.
+    if (std::isnan(face_dist2)) return vertex_dist2;
+    return std::min(vertex_dist2, std::max(dist2_point_box(center, lo, hi), face_dist2));
 }
 
 std::vector<uint32_t> MeshLocator::query_box(const Vec3& lo, const Vec3& hi) const {
@@ -750,4 +773,58 @@ std::vector<uint32_t> MeshLocator::query_box(const Vec3& lo, const Vec3& hi) con
 
     std::sort(result.begin(), result.end());
     return result;
+}
+
+MeshLocator::OversizeMarker::OversizeMarker(const MeshLocator& locator)
+    : locator_(locator), diameters_(locator.order_.size()), subtree_max_(locator.nodes_.size()) {
+    // Reverse preorder visits both children before their parent.
+    for (std::size_t i = locator.nodes_.size(); i-- > 0;) {
+        const auto& node = locator.nodes_[i];
+        if (node.right != 0) {
+            subtree_max_[i] = std::max(subtree_max_[i + 1], subtree_max_[node.right]);
+        } else {
+            for (uint32_t j = node.first; j < node.first + node.count; ++j) {
+                diameters_[j] = poisson::tet_diameter(*locator.mesh_, locator.order_[j]);
+                subtree_max_[i] = std::max(subtree_max_[i], diameters_[j]);
+            }
+        }
+    }
+}
+
+void MeshLocator::OversizeMarker::mark(const Vec3& center, const std::function<double(double)>& target) {
+    if (!finite_vec(center) || !target)
+        throw std::invalid_argument("MeshLocator::OversizeMarker: expected a finite center and a size function");
+    if (!subtree_max_.empty()) mark_node(0, center, target(0.0), target);
+}
+
+double MeshLocator::OversizeMarker::mark_node(uint32_t index, const Vec3& center, double min_size,
+                                              const std::function<double(double)>& target) {
+    const auto& node = locator_.nodes_[index];
+    const double max_size = subtree_max_[index];
+    if (max_size == 0.0 || max_size <= target(std::sqrt(dist2_point_box(center, node.box.lo, node.box.hi))))
+        return max_size;
+
+    if (node.right != 0) {
+        const double left = mark_node(index + 1, center, min_size, target);
+        const double right = mark_node(node.right, center, min_size, target);
+        return subtree_max_[index] = std::max(left, right);
+    }
+
+    const auto& mesh = *locator_.mesh_;
+    double remaining = 0.0;
+    for (uint32_t i = node.first; i < node.first + node.count; ++i) {
+        const double h = diameters_[i];
+        if (h > min_size) {
+            const uint32_t elem = locator_.order_[i];
+            const auto& ids = mesh.elements[elem].node;
+            const double d2 = sphere_tet_face_distance_squared(mesh, ids, corners(mesh, ids), center);
+            if (h > target(std::sqrt(d2))) {
+                marked_.push_back(elem);
+                diameters_[i] = 0.0;
+                continue;
+            }
+        }
+        remaining = std::max(remaining, h);
+    }
+    return subtree_max_[index] = remaining;
 }

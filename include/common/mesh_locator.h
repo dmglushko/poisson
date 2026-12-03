@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -55,9 +56,28 @@ struct SegmentWalkResult {
 };
 
 // Spatial index over a tetrahedral mesh. Holds a non-owning reference to `MeshProperties`:
-// the mesh must outlive the locator and remain unchanged while it is queried.
+// the mesh must outlive the locator, and its geometry and topology must remain unchanged.
 class MeshLocator {
 public:
+    // Marks tets whose diameter exceeds a nondecreasing size target evaluated at the
+    // distance from the center to the tet. Later calls skip already marked tets.
+    // The locator must outlive the marker and remain unchanged.
+    class OversizeMarker {
+    public:
+        explicit OversizeMarker(const MeshLocator& locator);
+        OversizeMarker(const MeshLocator&&) = delete;
+        void mark(const std::array<double, 3>& center, const std::function<double(double)>& target);
+        const std::vector<uint32_t>& marked() const { return marked_; }
+
+    private:
+        double mark_node(uint32_t index, const std::array<double, 3>& center, double min_size,
+                         const std::function<double(double)>& target);
+        const MeshLocator& locator_;
+        std::vector<double> diameters_;
+        std::vector<double> subtree_max_;
+        std::vector<uint32_t> marked_;
+    };
+
     struct Location {
         uint32_t              element = 0;      // index into MeshProperties::elements
         std::array<double, 4> barycentric{};    // barycentric coordinates in `element`
@@ -109,6 +129,11 @@ public:
     // Same set as above, but clears `out` and fills it with the unique tet indices in
     // unspecified (unsorted) order, reusing `out`'s capacity across calls.
     void query_sphere(const std::array<double, 3>& center, double radius, std::vector<uint32_t>& out) const;
+
+    // Thresholds for filtering candidates from a larger query_sphere. For a candidate
+    // returned by that query, membership at a smaller radius uses distance <= padded radius.
+    double sphere_query_radius_squared(double radius) const;
+    double sphere_query_distance_squared(const std::array<double, 3>& center, uint32_t element) const;
 
     // All tets whose axis-aligned bounding box (not the tet itself) intersects the closed box
     // [lo, hi]: a conservative superset of the tets that exactly intersect the box. Returned

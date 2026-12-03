@@ -101,10 +101,16 @@ versus ~170 B/tet for the previous layout with per-tet barycentric gradients and
   accepted when any vertex lies in the ball, else rejected by its box distance, else
   accepted if `V_0..V_3(center) >= 0` (center inside) or a face triangle is within the
   radius. The overload taking `out` clears it and fills unsorted unique indices reusing its
-  capacity; the vector-returning overload calls it and sorts.
+  capacity. The vector-returning overload calls it and sorts. To reuse candidates at a smaller
+  radius, compare `sphere_query_distance_squared(center, tet)` against
+  `sphere_query_radius_squared(radius)` using an inclusive bound.
 - `query_box(lo, hi)` returns the tets whose AABB overlaps `[lo, hi]` (a conservative
   superset of exact tet-box intersection), sorted; a node box inside `[lo, hi]` accepts its
   whole range, and leaf tets' boxes are recomputed exactly from their four vertices.
+- `MeshLocator::OversizeMarker` collects tets whose diameter exceeds a nondecreasing
+  radial size target. It uses the BVH's box distances and the largest unmarked tet diameter
+  in each subtree to skip work. Multiple target queries on the same mesh accumulate unique
+  marks.
 
 ## Mesh quality
 
