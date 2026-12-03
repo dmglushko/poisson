@@ -35,6 +35,7 @@ from poisson_runner import (  # noqa: E402
     run_experiment,
 )
 from poisson_runner.cli import main as cli_main  # noqa: E402
+from poisson_runner.h5_schema import has_schema, schema_name  # noqa: E402
 
 SMALL_MESH = """$MeshFormat
 2.2 0 8
@@ -91,6 +92,21 @@ class RunnerTestSuite(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_hdf5_schema_names(self) -> None:
+        with h5py.File(self.tmp / "schema_names.h5", "w") as h5:
+            h5.attrs.create("schema_version", 1, dtype="<u4")
+            h5.attrs.create("schema", b"SolverResult", dtype="S20")
+            self.assertTrue(has_schema(h5.attrs, "SolverResult", 1))
+            del h5.attrs["schema"]
+            h5.attrs["schema"] = "SolverResult"
+            self.assertTrue(has_schema(h5.attrs, "SolverResult", 1))
+            self.assertFalse(has_schema(h5.attrs, "SolverResult", 2))
+            self.assertFalse(has_schema(h5.attrs, "NodalField"))
+        self.assertEqual(schema_name(b"SolverResult\x00\x00"), "SolverResult")
+        self.assertIsNone(schema_name(b"\xff"))
+        self.assertFalse(has_schema({"schema": 1}, "SolverResult"))
+        self.assertFalse(has_schema({"schema": "SolverResult"}, "SolverResult", 1))
 
     def test_blake3_vectors(self) -> None:
         self.assertTrue(blake3_version().startswith("1."))

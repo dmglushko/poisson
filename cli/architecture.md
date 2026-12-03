@@ -163,6 +163,9 @@ finite `> 0`). The summary (`n_nodes`, `n_elements`, `mean_ratio_min/p05/median/
   `name_offsets` for strings.
 - Validates scalar schema attributes, exact on-disk numeric types, boolean flags, and
   cross-array index bounds on read.
+- Python callers can use `poisson_runner.h5_schema` to identify an artifact by schema name
+  and optionally version. It accepts NUL-padded fixed-length UTF-8 bytes and variable-length
+  UTF-8 strings.
 
 ## Adding a New Stage CLI (Teammate Recipe)
 
