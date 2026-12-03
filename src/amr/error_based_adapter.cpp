@@ -18,7 +18,6 @@ StageInfo estimate_stage(const ErrorEstimate& estimate) {
     stage.method = info.estimator;
     stage.time = info.time;
     stage.metrics = info.details;
-    stage.metrics["total"] = estimate.total;
     stage.metrics["max_indicator"] = info.max_indicator;
     stage.metrics["point_sources"] = static_cast<double>(info.point_sources);
     stage.metrics["excluded_elements"] = static_cast<double>(info.excluded_elements);
@@ -94,6 +93,7 @@ AdaptationResult ErrorBasedAdapter::Session::adapt_step(const MeshProperties& me
     if (!std::isfinite(est.total))
         throw std::runtime_error("error_based adapter: estimated total error is not finite (" +
                                  std::to_string(est.total) + ")");
+    result.estimated_error = est.total;
     result.info.stages.push_back(estimate_stage(est));
 
     // Keep the baseline local until this step succeeds so a failing refinement does not

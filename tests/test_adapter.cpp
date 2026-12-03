@@ -26,14 +26,6 @@ std::vector<double> smooth_u(const MeshProperties& mesh) {
     return u;
 }
 
-// The total error the adapter estimated this cycle: the "total" metric of its estimate stage,
-// or empty when it did not estimate.
-std::optional<double> estimated_total(const AdaptationResult& r) {
-    for (const StageInfo& stage : r.info.stages)
-        if (stage.stage == "estimate") return stage.metrics.at("total");
-    return std::nullopt;
-}
-
 RefinementInput smooth_input(const std::vector<double>& u) {
     return {u, [](const std::array<double, 3>& x, uint32_t) {
                 return 3 * pi * pi * std::sin(pi * x[0]) * std::sin(pi * x[1]) * std::sin(pi * x[2]);
@@ -62,7 +54,7 @@ void test_multi_cycle_and_session_history() {
             last = session->adapt(mesh, smooth_input(u));
             CHECK(last.info.adapter == "error_based");
             CHECK(last.info.elements_before == mesh.elements.size());
-            CHECK(estimated_total(last).has_value());
+            CHECK(last.estimated_error.has_value());
             if (last.status != AdaptationStatus::adapted) break;
             CHECK(last.mesh.has_value() && last.parents.has_value());
             CHECK(last.info.elements_after == last.mesh->elements.size());
@@ -101,7 +93,7 @@ void test_absolute_and_combined_tolerance() {
     CHECK(r.status == AdaptationStatus::converged);
     CHECK(!r.mesh.has_value());
     CHECK(r.info.stages.size() == 1);
-    CHECK_NEAR(estimated_total(r).value(), initial, 1e-12);
+    CHECK_NEAR(r.estimated_error.value(), initial, 1e-12);
 
     // Both absolute and relative set: the smaller (stricter) bound wins, so a generous
     // absolute tolerance does not stop early when relative_tolerance = 0.5 demands halving.
@@ -125,7 +117,7 @@ void test_max_elements_limit() {
     const AdaptationResult r1 = with_estimate.start()->adapt(mesh, input);
     CHECK(r1.status == AdaptationStatus::limit_reached);
     CHECK(!r1.mesh.has_value());
-    CHECK(estimated_total(r1).has_value() && estimated_total(r1).value() > 0);
+    CHECK(r1.estimated_error.has_value() && r1.estimated_error.value() > 0);
     CHECK(r1.info.stages.size() == 1 && r1.info.stages[0].stage == "estimate");
 
     // estimate_at_limit = false: stops immediately before running the estimator.
@@ -135,7 +127,7 @@ void test_max_elements_limit() {
     const AdaptationResult r2 = skip_estimate.start()->adapt(mesh, input);
     CHECK(r2.status == AdaptationStatus::limit_reached);
     CHECK(!r2.mesh.has_value());
-    CHECK(!estimated_total(r2).has_value());
+    CHECK(!r2.estimated_error.has_value());
     CHECK(r2.info.stages.empty());
 
     // At max_elements, the estimator can still run before refinement stops.
@@ -145,7 +137,7 @@ void test_max_elements_limit() {
     const AdaptationResult r3 = at_limit.start()->adapt(mesh, input);
     CHECK(r3.status == AdaptationStatus::limit_reached);
     CHECK(!r3.mesh.has_value());
-    CHECK(estimated_total(r3).has_value());
+    CHECK(r3.estimated_error.has_value());
 
     const ErrorBasedAdapter below_limit(std::make_shared<KellyEstimator>(), std::make_shared<DorflerMarking>(),
                                         std::make_shared<LongestEdgeBisection>(), {.max_elements = 55});
@@ -166,7 +158,7 @@ void test_unchanged_and_driver_placeholder() {
     CHECK(r.status == AdaptationStatus::unchanged);
     CHECK(!r.mesh.has_value());
     CHECK(r.info.stages.size() == 2);   // estimate + mark; refine skipped
-    CHECK_NEAR(estimated_total(r).value(), 0.0, 1e-12);
+    CHECK_NEAR(r.estimated_error.value(), 0.0, 1e-12);
     CHECK(r.info.stages[1].metrics.at("marked") == 0);
 
     // Smoke-check placeholder PoissonDriver header compiles and stores the optional adapter.
@@ -200,8 +192,8 @@ void test_overflow_and_failed_first_call() {
                                  ErrorBasedAdapter::Settings{.relative_tolerance = 0.5});
     const AdaptationResult r = huge.start()->adapt(mesh, input);
     CHECK(r.status == AdaptationStatus::adapted);
-    CHECK(estimated_total(r).has_value() && std::isfinite(estimated_total(r).value()));
-    CHECK_NEAR(estimated_total(r).value() / (std::sqrt(6.0) * 1e200), 1.0, 1e-12);
+    CHECK(r.estimated_error.has_value() && std::isfinite(r.estimated_error.value()));
+    CHECK_NEAR(r.estimated_error.value() / (std::sqrt(6.0) * 1e200), 1.0, 1e-12);
 
     // Unrepresentable total norm (6 * (1e308)^2 overflows double) must throw rather than converge.
     const ErrorBasedAdapter unrepresentable(std::make_shared<ConstantEstimator>(1e308), std::make_shared<DorflerMarking>(),
@@ -256,7 +248,7 @@ void test_state_resume_matches_one_session() {
     const auto record = [](const AdaptationResult& r) {
         const double reopened =
             r.info.stages.size() == 3 ? r.info.stages[2].metrics.at("reopened_green_families") : 0.0;
-        return Cycle{r.status, estimated_total(r).value(), r.info.elements_after, reopened};
+        return Cycle{r.status, r.estimated_error.value(), r.info.elements_after, reopened};
     };
 
     std::vector<Cycle> continuous;
@@ -320,8 +312,7 @@ void test_state_resume_matches_one_session() {
                  adapter.start(ErrorBasedAdapter::State{.history = {}, .initial_error = std::nan("")}), "initial_error");
 }
 
-// eta in ErrorBasedExtras: one indicator per INPUT tet whenever the estimator ran; its norm is
-// the estimate stage's "total" metric. When nothing was estimated, extras holds std::monostate.
+// The estimate and the input tet indicators are both available whenever the estimator runs.
 void test_eta_returned() {
     const MeshProperties mesh = cube_mesh(2);   // 48 tets
     const auto u = smooth_u(mesh);
@@ -341,7 +332,7 @@ void test_eta_returned() {
     if (adapted_eb) {
         CHECK(adapted_eb->eta.size() == mesh.elements.size());   // input mesh, not the refined one
         CHECK(adapted.mesh->elements.size() != adapted_eb->eta.size());
-        CHECK_NEAR(norm(adapted_eb->eta), estimated_total(adapted).value(), 1e-12 * estimated_total(adapted).value());
+        CHECK_NEAR(norm(adapted_eb->eta), adapted.estimated_error.value(), 1e-12 * adapted.estimated_error.value());
         CHECK(*std::max_element(adapted_eb->eta.begin(), adapted_eb->eta.end()) ==
               adapted.info.stages[0].metrics.at("max_indicator"));
         const auto expected_marked = DorflerMarking().mark(mesh, adapted_eb->eta);
@@ -402,7 +393,7 @@ void test_linear_indicator_sum() {
                                     std::make_shared<LongestEdgeBisection>());
     const AdaptationResult r = adapter.start()->adapt(mesh, RefinementInput{u, {}, {}});
     CHECK(r.status == AdaptationStatus::adapted);
-    CHECK_NEAR(estimated_total(r).value(), 48.0 * 49.0 / 2, 1e-9);
+    CHECK_NEAR(r.estimated_error.value(), 48.0 * 49.0 / 2, 1e-9);
     const auto& eta = std::get<ErrorBasedExtras>(r.extras).eta;
     const double by_values = double(DorflerMarking().mark(mesh, eta, IndicatorSum::values).size());
     const double by_squares = double(DorflerMarking().mark(mesh, eta).size());
@@ -417,7 +408,7 @@ void test_linear_indicator_sum() {
     CHECK(t.status == AdaptationStatus::adapted);
     double sum = 0;
     for (double e : std::get<ErrorBasedExtras>(t.extras).eta) sum += e;
-    CHECK_NEAR(estimated_total(t).value(), sum, 1e-12 * sum);
+    CHECK_NEAR(t.estimated_error.value(), sum, 1e-12 * sum);
 }
 
 // When point-source exclusion masks every non-metal tet, total == 0 must not falsely report
@@ -437,7 +428,7 @@ void test_all_excluded_does_not_converge() {
     const AdaptationResult r = session->adapt(cube, input);
     CHECK(r.status == AdaptationStatus::unchanged);
     CHECK(!r.mesh.has_value());
-    CHECK_NEAR(estimated_total(r).value(), 0.0, 0.0);
+    CHECK_NEAR(r.estimated_error.value(), 0.0, 0.0);
     CHECK(!r.info.warnings.empty());
     CHECK(!r.info.stages.empty() && !r.info.stages[0].warnings.empty());
     CHECK(!session->state().initial_error.has_value());

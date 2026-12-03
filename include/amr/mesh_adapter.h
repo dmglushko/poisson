@@ -42,11 +42,11 @@ enum class AdaptationStatus {
 // AdaptationResult fields strictly common across all adapters.
 struct ErrorBasedExtras {
     // Per tet of the INPUT mesh (indexed like mesh.elements): the local error indicator eta_K
-    // the decision was based on, estimated before any refinement. Its norm is the "total" metric of
-    // the estimate stage in Info::stages.
+    // the decision was based on, estimated before any refinement. Its aggregate is
+    // AdaptationResult::estimated_error.
     std::vector<double>   eta;
     // Sorted, unique indices into the INPUT mesh's elements chosen by MarkingStrategy::mark().
-    // Empty when marking did not run (converged, limit_reached) or marked nothing (unchanged).
+    // Empty when marking was skipped or produced no marks.
     std::vector<uint32_t> marked;
 };
 
@@ -63,6 +63,7 @@ struct AdaptationResult {
     };
 
     AdaptationStatus              status = AdaptationStatus::unchanged;
+    std::optional<double>         estimated_error; // aggregate error estimate of the input mesh, if estimated
     std::optional<MeshProperties> mesh;            // populated iff status == adapted
     std::optional<Parents>        parents;         // populated when the method tracks parents
     AdaptationExtras              extras;          // adapter-specific per-cycle outputs, if any

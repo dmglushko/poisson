@@ -32,6 +32,9 @@ over those helpers.
 `adapt_mesh(run, mesh, solution, config=..., state=None)` runs one `poisson_adapt` cycle and
 always returns `{"mesh", "parents", "state", "eta", "marked"}`; chain cycles by passing the previous
 result's `mesh` and `state` (the status is `result["mesh"].info["status"]`).
+`adapt_estimated_error(result["mesh"].info)` reads the input mesh's aggregate estimate.
+It returns `None` if estimation was skipped and can read older sidecars that stored the
+estimate as the `estimate` stage's `total` metric.
 
 `import_mesh(..., screening=True)` passes `--screening on|off` to the importer.
 

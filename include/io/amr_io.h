@@ -6,6 +6,7 @@
 #include "amr/refiner.h"
 
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 // Deterministic HDF5 serialization and JSON Info sidecar I/O for AMR stage artifacts.
@@ -39,6 +40,8 @@ std::vector<double> read_error_indicators(const std::filesystem::path& file);
 void write_marked_elements(const std::filesystem::path& file, const std::vector<uint32_t>& marked);
 std::vector<uint32_t> read_marked_elements(const std::filesystem::path& file);
 
-void write_info_json(const std::filesystem::path& file, AdaptationStatus status, const AdaptationResult::Info& info);
+// The control outputs status and estimated_error (number, or null when absent) go next to Info.
+void write_info_json(const std::filesystem::path& file, AdaptationStatus status,
+                     std::optional<double> estimated_error, const AdaptationResult::Info& info);
 
 }   // namespace poisson::io

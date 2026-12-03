@@ -20,7 +20,7 @@ from ..cache import Artifact
 from ..driver import RunContext
 from ..report import BranchResult, ExperimentReport, _Names
 from ..results import SOURCE_BRANCH, SavedRun, evaluate
-from ..stages import AmrCycle, diff_solution, mesh_stats
+from ..stages import AmrCycle, adapt_estimated_error, diff_solution, mesh_stats
 
 __all__ = [
     "BRANCH_COLUMNS",
@@ -335,13 +335,12 @@ def _number(v: Any) -> float | None:
 
 
 def _adapt_columns(info: Mapping[str, Any]) -> dict[str, Any]:
-    row: dict[str, Any] = {"eta_total": None, "estimator_method": None, "marked": None,
+    row: dict[str, Any] = {"eta_total": adapt_estimated_error(info), "estimator_method": None, "marked": None,
                            "estimate_time_s": None, "mark_time_s": None, "refine_time_s": None,
                            "adapt_time_s": _number(info.get("time")) if info else None}
     for stage in info.get("stages", []) if info else []:
         kind, metrics = stage.get("stage"), stage.get("metrics") or {}
         if kind == "estimate":
-            row["eta_total"] = _number(metrics.get("total"))
             row["estimator_method"] = stage.get("method")
             row["estimate_time_s"] = _number(stage.get("time"))
         elif kind == "mark":

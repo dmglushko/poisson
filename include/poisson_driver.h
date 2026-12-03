@@ -50,7 +50,7 @@ enum class DriverStopReason {
 //         // 6. If !session: stop (DriverStopReason::single_solve)
 //         // 7. If cycle + 1 == max_cycles: stop (DriverStopReason::max_cycles)
 //         // 8. AdaptationResult adapted = session->adapt(mesh, refinement_input);
-//         //    Record adapted.info (stages, time, warnings; the error is the estimate stage's "total").
+//         //    Record adapted.info and adapted.estimated_error.
 //         // 9. If adapted.status != AdaptationStatus::adapted: stop accordingly.
 //         // 10. If max_nodes && adapted.mesh->nodes.size() > *max_nodes:
 //         //       discard adapted.mesh, stop (DriverStopReason::max_nodes).

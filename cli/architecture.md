@@ -80,7 +80,8 @@ poisson_adapt --mesh <mesh.h5> --solution <nodal_field.h5> --config <config.json
   (possibly baseline-updated) input state. `--eta-out` holds `ErrorBasedExtras::eta` from
   `AdaptationResult::extras` for the input mesh (empty when nothing was estimated), and
   `--marked-out` holds `ErrorBasedExtras::marked` (sorted input tet indices chosen by marking;
-  empty when marking did not run or marked nothing). The status is in `--info-out`.
+  empty when marking did not run or marked nothing). `--info-out` carries the status and
+  `estimated_error`, a number when the estimator ran and `null` otherwise.
 - The Python `adapt_mesh` helper always requests all five `.h5` outputs.
 - The adapter's `max_elements` setting caps the refined tet count including conformity
   closure. At or above the cap, the CLI can estimate the input mesh and return it unchanged.

@@ -62,6 +62,7 @@ using AdaptationExtras = std::variant<std::monostate, ErrorBasedExtras>;
 
 struct AdaptationResult {
     AdaptationStatus              status;   // adapted / converged / limit_reached / unchanged
+    std::optional<double>         estimated_error;
     std::optional<MeshProperties> mesh;     // iff adapted
     std::optional<Parents>        parents;  // iff adapted (new mesh -> input mesh)
     AdaptationExtras              extras;   // adapter-specific per-cycle outputs, if any
@@ -71,11 +72,12 @@ struct AdaptationResult {
 
 Adapter-specific per-cycle data goes in the `extras` variant so top-level `AdaptationResult`
 fields stay strictly common across all adapters. For `ErrorBasedAdapter`, `extras` holds
-`ErrorBasedExtras{eta, marked}` (`eta` computed on the input mesh before any refinement; its norm
-$\sqrt{\sum_K \eta_K^2}$, or $\sum_K \eta_K$ for an estimator with `IndicatorSum::values`, is the `total` metric of the `estimate` entry in `info.stages`; `marked` holds the sorted input tet indices chosen by marking when adapted, and is empty otherwise) on every outcome where the estimator ran (`adapted`,
-`converged`, `unchanged`, and `limit_reached` with `estimate_at_limit = true`), and
-`std::monostate` when estimation was skipped. Mesh-sized arrays (`mesh`, `parents`, `eta`, `marked`)
-are result data, never `Info`, so CLIs write them as `.h5` and `Info` as `.info.json`.
+`ErrorBasedExtras{eta, marked}` whenever the estimator ran and `std::monostate` when it was
+skipped. `eta` describes the input mesh and `marked` contains the sorted input indices from
+the marking strategy. The optional `estimated_error` holds the input mesh's aggregate,
+$\sqrt{\sum_K \eta_K^2}$ or $\sum_K \eta_K$ for `IndicatorSum::values`, whenever the
+estimator ran. The CLI writes mesh-sized outputs to HDF5 and puts the estimate alongside
+`status` in the info JSON.
 
 ### Cross-cycle state: `ErrorBasedAdapter::State`
 
@@ -113,10 +115,9 @@ Each result has a nested `Info` with typed fields for the common numbers (`time`
 and node counts, `warnings`), plus a `details` map for
 method-specific diagnostics (`element_part`, `red`, `passes`, ...). `AdaptationResult::Info`
 also carries a `std::vector<StageInfo> stages` recording every internal stage that actually
-ran (`estimate`, `mark`, `refine`, or whatever stages a future adapter uses). Following the
-root convention, `Info` never repeats a result value: the error estimate is
-`ErrorEstimate::total` (not in `ErrorEstimate::Info`), and in an `AdaptationResult` it is the
-`total` metric of the `estimate` stage.
+ran (`estimate`, `mark`, `refine`, or whatever stages a future adapter uses). The error
+estimate is returned as `ErrorEstimate::total` and passed through as
+`AdaptationResult::estimated_error`.
 
 ## Estimation
 

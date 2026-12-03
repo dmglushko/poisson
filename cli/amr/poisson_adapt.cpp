@@ -291,7 +291,9 @@ int main(int argc, char** argv) {
         }
         if (flags.contains("--info-out")) {
             staged.add(flags.at("--info-out"), "info",
-                       [&](const fs::path& p) { poisson::io::write_info_json(p, result.status, result.info); });
+                       [&](const fs::path& p) {
+                           poisson::io::write_info_json(p, result.status, result.estimated_error, result.info);
+                       });
         }
         staged.publish();
     } catch (const std::exception& error) {

@@ -421,6 +421,24 @@ def import_free_charges(
     return result
 
 
+def adapt_estimated_error(info: Mapping[str, Any] | None) -> float | None:
+    """Read the input mesh's aggregate estimate from a poisson_adapt info sidecar.
+
+    Older sidecars store it in the estimate stage's total metric. An explicit
+    null means estimation was skipped.
+    """
+    if not info:
+        return None
+    if "estimated_error" in info:
+        value = info["estimated_error"]
+    else:
+        stages = info.get("stages") or ()
+        value = next(((s.get("metrics") or {}).get("total") for s in stages if s.get("stage") == "estimate"), None)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def adapt_mesh(
     run: RunContext,
     mesh: Artifact | str | os.PathLike[str],

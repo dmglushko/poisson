@@ -16,7 +16,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-from poisson_runner import AmrCycle, Artifact, SavedRun  # noqa: E402
+from poisson_runner import AmrCycle, Artifact, SavedRun, adapt_estimated_error  # noqa: E402
 from poisson_runner.analysis import (  # noqa: E402
     CYCLE_COLUMNS,
     CheckResult,
@@ -99,6 +99,14 @@ def synthetic_run(estimators=("kelly", "trajectory"), cycles=4, l2_scale=1.0, qu
 
 
 class TablesTest(unittest.TestCase):
+    def test_adapt_estimated_error_sidecars(self) -> None:
+        legacy = adapt_info(0.9, "kelly")
+        self.assertEqual(adapt_estimated_error(legacy), 0.9)
+        self.assertEqual(adapt_estimated_error({**legacy, "estimated_error": 0.2}), 0.2)
+        self.assertEqual(adapt_estimated_error({"estimated_error": 0.0}), 0.0)
+        self.assertIsNone(adapt_estimated_error({**legacy, "estimated_error": None}))
+        self.assertIsNone(adapt_estimated_error({}))
+
     def test_cycle_table_joins_the_evaluation(self) -> None:
         saved, ev = synthetic_run()
         t = cycle_table(saved, evaluation=ev)

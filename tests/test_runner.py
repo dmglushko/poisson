@@ -859,7 +859,7 @@ pathlib.Path(a.info_out).write_text(json.dumps({{"time": 0.015}}))
             self.assertEqual(info["status"], "adapted")
             self.assertGreater(info["elements_after"], info["elements_before"])
             self.assertEqual(len(info["stages"]), 3)
-            self.assertNotIn("error_estimate", info)   # the error is the estimate stage's "total"
+            self.assertNotIn("total", info["stages"][0]["metrics"])
             with h5py.File(res["eta"].path, "r") as h5:
                 self.assertEqual(h5.attrs["schema"], b"ErrorIndicators")
                 eta = h5["eta"][:]
@@ -870,7 +870,7 @@ pathlib.Path(a.info_out).write_text(json.dumps({{"time": 0.015}}))
             self.assertEqual(len(marked), int(info["stages"][1]["metrics"]["marked"]))
             self.assertEqual(marked.tolist(), sorted(set(marked.tolist())))
             self.assertTrue(all(0 <= int(k) < info["elements_before"] for k in marked))
-            total = info["stages"][0]["metrics"]["total"]   # the estimate stage's error estimate
+            total = info["estimated_error"]
             self.assertAlmostEqual(float(np.sqrt(np.sum(eta**2))), total, places=12)
             with h5py.File(res["parents"].path, "r") as h5:
                 self.assertEqual(len(h5["elements"][:]), info["elements_after"])
@@ -899,7 +899,7 @@ pathlib.Path(a.info_out).write_text(json.dumps({{"time": 0.015}}))
         self.assertEqual([r["mesh"].info["status"] for r in two], ["adapted", "adapted"])
         self.assertGreater(two[1]["mesh"].info["elements_after"], two[0]["mesh"].info["elements_after"])
         est_metrics = two[1]["mesh"].info["stages"][0]["metrics"]
-        self.assertIn("total", est_metrics)
+        self.assertIn("estimated_error", two[1]["mesh"].info)
         self.assertIn("point_sources", est_metrics)
         self.assertNotIn("elements", est_metrics)   # already Info's elements_before
         ref_metrics = two[1]["mesh"].info["stages"][2]["metrics"]
@@ -909,7 +909,7 @@ pathlib.Path(a.info_out).write_text(json.dumps({{"time": 0.015}}))
             self.assertNotIn(repeated, ref_metrics)
         with h5py.File(two[1]["state"].path, "r") as h5:
             # The baseline stays the FIRST cycle's error, not the second's.
-            self.assertAlmostEqual(float(h5["initial_error"][0]), two[0]["mesh"].info["stages"][0]["metrics"]["total"],
+            self.assertAlmostEqual(float(h5["initial_error"][0]), two[0]["mesh"].info["estimated_error"],
                                    places=12)
 
         # 3. relative_tolerance works across processes via `state`: a huge tolerance converges on
@@ -983,6 +983,14 @@ pathlib.Path(a.info_out).write_text(json.dumps({{"time": 0.015}}))
         self.assertNotEqual(directory.returncode, 0)
         self.assertIn("is a directory", directory.stderr)
         self.assertFalse((self.tmp / "check_out.h5").exists())
+
+        info_path = self.tmp / "capped_info.json"
+        capped = run_adapt_raw(config_for("kelly", "red_green", max_elements=1, estimate_at_limit=False),
+                               ["--info-out", str(info_path)])
+        self.assertEqual(capped.returncode, 0, capped.stderr)
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        self.assertEqual(info["status"], "limit_reached")
+        self.assertIsNone(info["estimated_error"])
 
     def test_consensus_runner_fixes(self) -> None:
         """Verifies experiment-wide lease, negative max_bytes rejection, ephemeral cleanup, and spec_hash+version."""

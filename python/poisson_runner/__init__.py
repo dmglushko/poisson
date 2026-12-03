@@ -44,6 +44,7 @@ from .stages import (
     AmrCycle,
     Stage,
     StageCall,
+    adapt_estimated_error,
     adapt_mesh,
     amr_loop,
     case_inputs,
@@ -65,6 +66,7 @@ from .stages import (
 )
 
 __all__ = [
+    "adapt_estimated_error",
     "adapt_mesh",
     "AmrCycle",
     "amr_loop",

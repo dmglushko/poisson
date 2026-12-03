@@ -218,7 +218,8 @@ std::vector<uint32_t> read_marked_elements(const fs::path& file) {
     return read_dataset_1d<uint32_t>(file, h5.id, "marked");
 }
 
-void write_info_json(const fs::path& file, AdaptationStatus status, const AdaptationResult::Info& info) {
+void write_info_json(const fs::path& file, AdaptationStatus status, std::optional<double> estimated_error,
+                     const AdaptationResult::Info& info) {
     auto status_str = [](AdaptationStatus s) -> const char* {
         switch (s) {
         case AdaptationStatus::adapted: return "adapted";
@@ -233,6 +234,7 @@ void write_info_json(const fs::path& file, AdaptationStatus status, const Adapta
     oss << "{\n"
         << "  \"type\": \"AdaptationResult::Info\",\n"
         << "  \"status\": " << escape_json(status_str(status)) << ",\n"
+        << "  \"estimated_error\": " << (estimated_error ? format_double(*estimated_error) : std::string("null")) << ",\n"
         << "  \"adapter\": " << escape_json(info.adapter) << ",\n"
         << "  \"time\": " << format_double(info.time) << ",\n"
         << "  \"elements_before\": " << info.elements_before << ",\n"
